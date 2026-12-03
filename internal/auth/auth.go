@@ -3,6 +3,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -20,8 +21,12 @@ type Verifier struct {
 
 type ctxKey struct{}
 
-// New builds a Verifier using OIDC discovery on issuer.
+// New builds a Verifier using OIDC discovery on issuer. clientID must not be
+// empty: it is compared with the token's azp claim.
 func New(ctx context.Context, issuer, clientID string, allowed []string) (*Verifier, error) {
+	if err := checkClientID(clientID); err != nil {
+		return nil, err
+	}
 	provider, err := oidc.NewProvider(ctx, issuer)
 	if err != nil {
 		return nil, fmt.Errorf("oidc discovery: %w", err)
@@ -33,15 +38,27 @@ func New(ctx context.Context, issuer, clientID string, allowed []string) (*Verif
 }
 
 // NewWithKeySet builds a Verifier with a fixed key set (tests).
-func NewWithKeySet(issuer, clientID string, allowed []string, ks oidc.KeySet) *Verifier {
+func NewWithKeySet(issuer, clientID string, allowed []string, ks oidc.KeySet) (*Verifier, error) {
+	if err := checkClientID(clientID); err != nil {
+		return nil, err
+	}
 	v := oidc.NewVerifier(issuer, ks, &oidc.Config{SkipClientIDCheck: true})
-	return newVerifier(v, clientID, allowed)
+	return newVerifier(v, clientID, allowed), nil
 }
 
+func checkClientID(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return errors.New("auth: empty OIDC client ID")
+	}
+	return nil
+}
+
+// newVerifier normalizes allowed usernames (trimmed, lowercased): Keycloak
+// usernames are case-insensitive.
 func newVerifier(v *oidc.IDTokenVerifier, clientID string, allowed []string) *Verifier {
 	set := make(map[string]struct{}, len(allowed))
 	for _, u := range allowed {
-		if u = strings.TrimSpace(u); u != "" {
+		if u = strings.ToLower(strings.TrimSpace(u)); u != "" {
 			set[u] = struct{}{}
 		}
 	}
@@ -78,19 +95,21 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		// Keycloak sets typ on its tokens: only access tokens are accepted.
-		if c.Typ != "" && c.Typ != "Bearer" {
+		// An absent typ is rejected too.
+		if c.Typ != "Bearer" {
 			unauthorized(w)
 			return
 		}
-		if _, ok := v.allowed[c.Username]; !ok || c.Username == "" {
+		user := strings.ToLower(c.Username)
+		if _, ok := v.allowed[user]; !ok || user == "" {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c.Username)))
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, user)))
 	})
 }
 
-// User returns the authenticated preferred_username, or "" if none.
+// User returns the authenticated preferred_username (lowercased), or "" if none.
 func User(ctx context.Context) string {
 	u, _ := ctx.Value(ctxKey{}).(string)
 	return u

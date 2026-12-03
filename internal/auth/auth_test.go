@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -67,7 +68,11 @@ func baseClaims() map[string]any {
 
 func testVerifier() *Verifier {
 	ks := &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{testKey.Public()}}
-	return NewWithKeySet(testIssuer, testClientID, []string{"thomas", " bob "}, ks)
+	v, err := NewWithKeySet(testIssuer, testClientID, []string{"thomas", " bob ", " Carol "}, ks)
+	if err != nil {
+		panic(err)
+	}
+	return v
 }
 
 type result struct {
@@ -185,12 +190,39 @@ func TestRefreshTokenRejected(t *testing.T) {
 	expectUnauthorized(t, run(t, "Bearer "+sign(t, testKey, c)))
 }
 
-func TestTypAbsentAccepted(t *testing.T) {
+func TestTypAbsentRejected(t *testing.T) {
 	c := baseClaims()
 	delete(c, "typ")
-	r := run(t, "Bearer "+sign(t, testKey, c))
-	if r.code != http.StatusOK {
-		t.Fatalf("code = %d", r.code)
+	expectUnauthorized(t, run(t, "Bearer "+sign(t, testKey, c)))
+}
+
+func TestTypEmptyRejected(t *testing.T) {
+	c := baseClaims()
+	c["typ"] = ""
+	expectUnauthorized(t, run(t, "Bearer "+sign(t, testKey, c)))
+}
+
+func TestEmptyClientIDRejected(t *testing.T) {
+	ks := &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{testKey.Public()}}
+	for _, id := range []string{"", "  "} {
+		if v, err := NewWithKeySet(testIssuer, id, []string{"thomas"}, ks); err == nil || v != nil {
+			t.Errorf("NewWithKeySet(clientID %q) = %v, %v; want error", id, v, err)
+		}
+		// Rejected before any discovery request (the issuer is unreachable).
+		if v, err := New(context.Background(), "http://127.0.0.1:1/realms/x", id, []string{"thomas"}); err == nil || v != nil || strings.Contains(err.Error(), "discovery") {
+			t.Errorf("New(clientID %q) = %v, %v; want client ID error", id, v, err)
+		}
+	}
+}
+
+func TestUsernameCaseInsensitive(t *testing.T) {
+	for _, u := range []string{"Thomas", "THOMAS", "carol", "CAROL"} {
+		c := baseClaims()
+		c["preferred_username"] = u
+		r := run(t, "Bearer "+sign(t, testKey, c))
+		if r.code != http.StatusOK || !r.called {
+			t.Errorf("%s: code = %d", u, r.code)
+		}
 	}
 }
 
