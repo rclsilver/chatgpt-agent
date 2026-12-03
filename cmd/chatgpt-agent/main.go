@@ -15,6 +15,7 @@ import (
 	"github.com/rclsilver/chatgpt-agent/internal/api"
 	"github.com/rclsilver/chatgpt-agent/internal/auth"
 	"github.com/rclsilver/chatgpt-agent/internal/config"
+	"github.com/rclsilver/chatgpt-agent/internal/events"
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
 	"github.com/rclsilver/chatgpt-agent/internal/store"
 )
@@ -52,6 +53,7 @@ func serve() error {
 		return err
 	}
 
+	hub := events.NewHub()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -61,6 +63,7 @@ func serve() error {
 		Store:  st,
 		Immich: immich.New(cfg.ImmichURL, cfg.ImmichAPIKey, immichHTTPClient()),
 		Auth:   verifier.Middleware,
+		Events: hub,
 		Cfg:    cfg,
 	}))
 
@@ -68,7 +71,12 @@ func serve() error {
 		Addr:              cfg.Listen,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		// No WriteTimeout: it would cut big downloads; /api/events also bounds
+		// each of its writes itself.
 	}
+
+	// Shutdown waits for idle connections: end the SSE streams first.
+	srv.RegisterOnShutdown(hub.Close)
 
 	errc := make(chan error, 1)
 	go func() {

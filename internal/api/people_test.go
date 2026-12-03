@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rclsilver/chatgpt-agent/internal/config"
+	"github.com/rclsilver/chatgpt-agent/internal/events"
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
 	"github.com/rclsilver/chatgpt-agent/internal/store"
 )
@@ -69,9 +70,15 @@ type env struct {
 	h      http.Handler
 	st     *store.Store
 	immich *fakeImmich
+	hub    *events.Hub
 }
 
 func newEnv(t *testing.T, h http.HandlerFunc) *env {
+	t.Helper()
+	return newEnvCfg(t, h, config.Config{CartMax: 10})
+}
+
+func newEnvCfg(t *testing.T, h http.HandlerFunc, cfg config.Config) *env {
 	t.Helper()
 	f := &fakeImmich{t: t, h: h}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -95,13 +102,15 @@ func newEnv(t *testing.T, h http.HandlerFunc) *env {
 	}
 	t.Cleanup(func() { st.Close() })
 
+	hub := events.NewHub()
 	handler := New(Deps{
 		Store:  st,
 		Immich: immich.New(f.srv.URL, "key", f.srv.Client()),
 		Auth:   stubAuth,
-		Cfg:    config.Config{CartMax: 10},
+		Events: hub,
+		Cfg:    cfg,
 	})
-	return &env{h: handler, st: st, immich: f}
+	return &env{h: handler, st: st, immich: f, hub: hub}
 }
 
 func (e *env) do(method, path, body string) *httptest.ResponseRecorder {
@@ -517,6 +526,14 @@ func TestRoutesRequireAuth(t *testing.T) {
 		"GET /api/people/" + personA + "/saved",
 		"PUT /api/people/" + personA + "/saved/" + assetA,
 		"DELETE /api/people/" + personA + "/saved/" + assetA,
+		"GET /api/cart",
+		"POST /api/cart",
+		"DELETE /api/cart",
+		"DELETE /api/cart/1",
+		"GET /api/phone",
+		"GET /api/phone/" + assetA + "/file",
+		"DELETE /api/phone/" + assetA,
+		"GET /api/events",
 		"GET /api/unknown",
 	}
 	for _, rt := range routes {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rclsilver/chatgpt-agent/internal/config"
+	"github.com/rclsilver/chatgpt-agent/internal/events"
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
 	"github.com/rclsilver/chatgpt-agent/internal/store"
 )
@@ -29,13 +30,16 @@ const (
 	immichJSONTimeout = 30 * time.Second
 )
 
-// Deps are the API's collaborators. Events and Uploads join in later tasks.
+// Deps are the API's collaborators. Uploads join in a later task.
 type Deps struct {
 	Store  *store.Store
 	Immich *immich.Client
 	// Auth wraps every route; it must reject unauthenticated requests.
 	Auth func(http.Handler) http.Handler
-	Cfg  config.Config
+	// Events receives the "cart" and "phone" views after every change and
+	// serves /api/events.
+	Events *events.Hub
+	Cfg    config.Config
 }
 
 type server struct {
@@ -47,6 +51,9 @@ type server struct {
 func New(deps Deps) http.Handler {
 	if deps.Auth == nil {
 		panic("api: Deps.Auth is required")
+	}
+	if deps.Events == nil {
+		panic("api: Deps.Events is required")
 	}
 	s := &server{deps}
 	mux := http.NewServeMux()
@@ -63,6 +70,15 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/people/{id}/saved", s.listSaved)
 	mux.HandleFunc("PUT /api/people/{id}/saved/{assetId}", s.save)
 	mux.HandleFunc("DELETE /api/people/{id}/saved/{assetId}", s.unsave)
+
+	mux.HandleFunc("GET /api/cart", s.getCart)
+	mux.HandleFunc("POST /api/cart", s.addToCart)
+	mux.HandleFunc("DELETE /api/cart", s.clearCart)
+	mux.HandleFunc("DELETE /api/cart/{id}", s.removeFromCart)
+	mux.HandleFunc("GET /api/phone", s.listPhone)
+	mux.HandleFunc("GET /api/phone/{id}/file", s.phoneFile)
+	mux.HandleFunc("DELETE /api/phone/{id}", s.deletePhone)
+	mux.Handle("GET /api/events", deps.Events)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not_found", nil)
