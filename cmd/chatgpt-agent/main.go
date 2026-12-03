@@ -12,7 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rclsilver/chatgpt-agent/internal/api"
+	"github.com/rclsilver/chatgpt-agent/internal/auth"
 	"github.com/rclsilver/chatgpt-agent/internal/config"
+	"github.com/rclsilver/chatgpt-agent/internal/immich"
+	"github.com/rclsilver/chatgpt-agent/internal/store"
 )
 
 func main() {
@@ -32,20 +36,39 @@ func serve() error {
 		return err
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	st, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 30*time.Second)
+	verifier, err := auth.New(discoveryCtx, cfg.OIDCIssuer, cfg.OIDCClientID, cfg.OIDCAllowedUsers)
+	cancelDiscovery()
+	if err != nil {
+		return err
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok"))
 	})
+	mux.Handle("/api/", api.New(api.Deps{
+		Store:  st,
+		Immich: immich.New(cfg.ImmichURL, cfg.ImmichAPIKey, immichHTTPClient()),
+		Auth:   verifier.Middleware,
+		Cfg:    cfg,
+	}))
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	errc := make(chan error, 1)
 	go func() {
@@ -65,4 +88,14 @@ func serve() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// immichHTTPClient has no overall Client.Timeout, which would also cut long
+// downloads of big originals: Immich must start answering within 30 s, JSON
+// calls are bounded by a per-request context in the api package, and streams
+// end when the browser goes away.
+func immichHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{Transport: tr}
 }

@@ -49,6 +49,10 @@ const (
 // uuidRE matches the canonical 8-4-4-4-12 hex form only (no braces, no urn:).
 var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+// CheckID returns an error wrapping ErrInvalidID unless id is a UUID, the form
+// of every Immich person and asset id.
+func CheckID(id string) error { return checkID(id) }
+
 func checkID(id string) error {
 	if !uuidRE.MatchString(id) {
 		return fmt.Errorf("%w: %q", ErrInvalidID, id)
