@@ -1,0 +1,114 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { ApiError } from "../lib/api.js";
+import { CHATGPT_URL, MAX_TOTAL_BYTES, MESSAGES, createOpener, uniqueNames } from "../lib/openchat.js";
+
+const item = (id, fileUrl) => ({ id, kind: "immich", ref: `r${id}`, thumbUrl: fileUrl, fileUrl });
+
+function fakes({ items, files = {}, attachResult = { ok: true } } = {}) {
+  const log = [];
+  const cartItems = items ?? [item(1, "/api/assets/a/file"), item(2, "/api/phone/p/file")];
+  const api = {
+    cart: async () => ({ items: cartItems, max: 10 }),
+    fileBlob: async (path) => {
+      log.push(`fileBlob ${path}`);
+      const f = files[path];
+      if (f instanceof Error) throw f;
+      return f ?? { type: "image/jpeg", bytes: new ArrayBuffer(3), name: "" };
+    },
+    clearCart: async () => {
+      log.push("clearCart");
+    },
+  };
+  const openTab = async (url) => {
+    log.push(`openTab ${url}`);
+    return 7;
+  };
+  const attach = async (tabId, list) => {
+    log.push(`attach ${tabId} ${list.map((f) => f.name).join(",")}`);
+    return typeof attachResult === "function" ? attachResult() : attachResult;
+  };
+  const steps = [];
+  return { log, steps, opener: createOpener({ api, openTab, attach, notify: (s) => steps.push(s) }) };
+}
+
+test("fetches every photo, opens ChatGPT, attaches, then clears the cart", async () => {
+  const f = fakes({ files: { "/api/assets/a/file": { type: "image/jpeg", bytes: new ArrayBuffer(3), name: "IMG_1.jpg" } } });
+  assert.deepEqual(await f.opener.open(), { ok: true });
+  assert.deepEqual(f.log, [
+    "fileBlob /api/assets/a/file",
+    "fileBlob /api/phone/p/file",
+    `openTab ${CHATGPT_URL}`,
+    "attach 7 IMG_1.jpg,photo-2.jpg",
+    "clearCart",
+  ]);
+  assert.deepEqual(f.steps, ["prepare", "open", "attach", "done"]);
+});
+
+test("a fileBlob error aborts before opening ChatGPT and keeps the cart", async () => {
+  const f = fakes({ files: { "/api/phone/p/file": new ApiError(422, "no_fullsize", "unsupported_format") } });
+  const res = await f.opener.open();
+  assert.equal(res.ok, false);
+  assert.equal(res.error.code, "no_fullsize");
+  assert.equal(res.message, "Photo 2 non convertible (format ou taille)");
+  assert.ok(!f.log.some((l) => l.startsWith("openTab") || l === "clearCart"), f.log.join("\n"));
+});
+
+test("other fileBlob errors use the usual messages", async () => {
+  const f = fakes({ files: { "/api/assets/a/file": new ApiError(502, "immich_unavailable") } });
+  const res = await f.opener.open();
+  assert.equal(res.message, "Immich injoignable");
+  assert.ok(!f.log.includes("clearCart"));
+});
+
+test("aborts when the photos exceed the total size", async () => {
+  const big = { type: "image/jpeg", bytes: { byteLength: MAX_TOTAL_BYTES / 2 + 1 }, name: "" };
+  const f = fakes({ files: { "/api/assets/a/file": big, "/api/phone/p/file": big } });
+  const res = await f.opener.open();
+  assert.equal(res.message, MESSAGES.tooLarge);
+  assert.ok(!f.log.some((l) => l.startsWith("openTab")));
+});
+
+test("keeps the cart when the content script cannot attach", async () => {
+  const f = fakes({ attachResult: { ok: false, error: "attach_failed" } });
+  const res = await f.opener.open();
+  assert.equal(res.ok, false);
+  assert.equal(res.message, MESSAGES.attachFailed);
+  assert.ok(!f.log.includes("clearCart"));
+});
+
+test("keeps the cart when the tab cannot be opened or scripted", async () => {
+  const f = fakes({
+    attachResult: () => {
+      throw new Error("Missing host permission for the tab");
+    },
+  });
+  const res = await f.opener.open();
+  assert.equal(res.message, MESSAGES.attachFailed);
+  assert.ok(!f.log.includes("clearCart"));
+});
+
+test("an empty cart does not open ChatGPT", async () => {
+  const f = fakes({ items: [] });
+  const res = await f.opener.open();
+  assert.equal(res.error.code, "empty");
+  assert.deepEqual(f.log, []);
+});
+
+test("only one operation at a time", async () => {
+  let release;
+  const f = fakes({ attachResult: () => new Promise((r) => (release = () => r({ ok: true }))) });
+  const first = f.opener.open();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(f.opener.busy(), true);
+  const second = await f.opener.open();
+  assert.equal(second.error.code, "busy");
+  release();
+  assert.deepEqual(await first, { ok: true });
+  assert.equal(f.opener.busy(), false);
+  assert.equal(f.log.filter((l) => l.startsWith("openTab")).length, 1);
+});
+
+test("uniqueNames suffixes duplicates", () => {
+  assert.deepEqual(uniqueNames(["a.jpg", "A.jpg", "a.jpg", "b"]), ["a.jpg", "A (2).jpg", "a (3).jpg", "b"]);
+});

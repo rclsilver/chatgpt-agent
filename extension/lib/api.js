@@ -63,6 +63,34 @@ function isApiPath(path) {
   return !/(^|\/)\.\.?(\/|$)|\\|\/\//.test(path) && !/%2e/i.test(path);
 }
 
+function safeName(name) {
+  // Last path segment, no control characters.
+  const clean = name.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\\/g, "/");
+  const base = clean.slice(clean.lastIndexOf("/") + 1).trim();
+  return base === "." || base === ".." ? "" : base;
+}
+
+/**
+ * File name from a Content-Disposition header ("" when absent). Handles the
+ * forms Go's mime.FormatMediaType writes: filename=token, filename="quoted"
+ * and RFC 5987 filename*=utf-8''percent-encoded (preferred when present).
+ */
+export function filenameFromDisposition(header) {
+  if (typeof header !== "string") return "";
+  const ext = /;\s*filename\*\s*=\s*([^']*)'[^']*'([^;\s]+)/i.exec(header);
+  if (ext && /^utf-8$/i.test(ext[1])) {
+    try {
+      const n = safeName(decodeURIComponent(ext[2]));
+      if (n) return n;
+    } catch {
+      // malformed percent-encoding: try filename=
+    }
+  }
+  const m = /;\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(header);
+  if (!m) return "";
+  return safeName(m[1] !== undefined ? m[1].replace(/\\(.)/g, "$1") : m[2]);
+}
+
 function defaultSleep(ms, signal) {
   return new Promise((resolve) => {
     const t = setTimeout(resolve, ms);
@@ -120,10 +148,13 @@ export function createApi({ baseUrl, getToken, fetch }) {
     return text ? JSON.parse(text) : undefined;
   }
 
+  /** GET an API file: {type, bytes: ArrayBuffer, name} (name may be ""). */
   async function fileBlob(path) {
     if (!isApiPath(path)) throw new Error(`invalid API path: ${path}`);
     const res = await send("GET", path);
-    return res.blob();
+    const type = (res.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+    const name = filenameFromDisposition(res.headers.get("Content-Disposition"));
+    return { type, bytes: await res.arrayBuffer(), name };
   }
 
   /**

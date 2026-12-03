@@ -471,6 +471,9 @@ function confirmButton(btn, action) {
 let signedIn = false;
 const liveState = { cart: null, phone: null };
 let opening = false;
+// Progress text of "Ouvrir dans ChatGPT" (from the background's openProgress).
+const OPEN_STEPS = { prepare: "Préparation des photos…", open: "Ouverture de ChatGPT…", attach: "Ouverture de ChatGPT…" };
+let openStep = null;
 // Phone photo whose 🗑 waits for the confirming click (survives re-renders).
 let armedPhone = null;
 let armedPhoneTimer;
@@ -525,8 +528,9 @@ function renderCart() {
   $("cart-empty").hidden = !cart || items.length > 0;
   $("cart-clear").disabled = items.length === 0;
   const open = $("cart-open");
-  open.disabled = items.length === 0 || opening;
-  open.textContent = opening ? "Ouverture…" : "Ouvrir dans ChatGPT";
+  const busy = opening || openStep !== null;
+  open.disabled = items.length === 0 || busy;
+  open.textContent = busy ? OPEN_STEPS[openStep] || OPEN_STEPS.prepare : "Ouvrir dans ChatGPT";
 }
 
 function phoneTile(shot, inCart) {
@@ -607,24 +611,32 @@ async function clearCart() {
 }
 
 async function openInChatGPT() {
-  if (opening) return;
+  if (opening || openStep !== null) return;
   opening = true;
+  hideError();
   renderCart();
   let res;
   try {
     res = await browser.runtime.sendMessage({ type: "openInChatGPT" });
   } catch (err) {
-    res = { ok: false, error: String(err?.message || err) };
+    res = { ok: false, error: { status: 0, code: "no_answer" }, message: String(err?.message || err) };
   } finally {
     opening = false;
     renderCart();
   }
   if (res?.ok) {
-    toast("Photos jointes dans ChatGPT");
+    if (res.warning) showError({ code: "not_cleared" }, res.warning);
+    else toast("Photos jointes dans ChatGPT");
     return;
   }
-  const code = res?.error || "no_answer";
-  showError({ code }, code === "not_implemented" ? "Pas encore disponible" : `Impossible d'ouvrir ChatGPT (${code})`);
+  // The cart is kept: the background only empties it after a confirmed drop.
+  const err = res?.error && typeof res.error === "object" ? res.error : { status: 0, code: "no_answer" };
+  showError(err, res?.message || errorMessage(err));
+}
+
+function applyOpenProgress(step) {
+  openStep = step in OPEN_STEPS ? step : null;
+  renderCart();
 }
 
 // ---------------------------------------------------------------- QR code
@@ -775,10 +787,11 @@ function fromExtensionPage(sender) {
   return sender.id === browser.runtime.id && typeof sender.url === "string" && sender.url.startsWith(browser.runtime.getURL(""));
 }
 
-// Live cart/phone state broadcast by the background.
+// Live cart/phone state and "Ouvrir dans ChatGPT" progress, broadcast by the background.
 browser.runtime.onMessage.addListener((msg, sender) => {
-  if (!fromExtensionPage(sender) || msg?.type !== "state") return undefined;
-  applyState(msg);
+  if (!fromExtensionPage(sender)) return undefined;
+  if (msg?.type === "state") applyState(msg);
+  else if (msg?.type === "openProgress") applyOpenProgress(msg.step);
   return undefined;
 });
 

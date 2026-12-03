@@ -1,0 +1,129 @@
+// "Ouvrir dans ChatGPT": fetches every cart photo, opens a new chatgpt.com
+// tab, has the content script attach the photos, then empties the cart. Pure:
+// the API and the tab operations are injected (background.js gives the
+// browser ones), so it runs under node --test.
+
+import { errorMessage } from "./api.js";
+
+export const CHATGPT_URL = "https://chatgpt.com/";
+/** ChatGPT's per-image limit (MaxSendBytes) times the default cart size. */
+export const MAX_TOTAL_BYTES = 10 * 20 * 1024 * 1024;
+
+export const MESSAGES = {
+  busy: "Ouverture déjà en cours",
+  empty: "Panier vide",
+  tooLarge: "Photos trop volumineuses (200 Mo max au total)",
+  attachFailed: "Impossible de joindre les photos dans ChatGPT (page modifiée ?)",
+  notCleared: "Photos jointes, mais le panier n'a pas pu être vidé",
+};
+
+const EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" };
+
+/** Makes names unique: "a.jpg", "a.jpg" → "a.jpg", "a (2).jpg". */
+export function uniqueNames(names) {
+  const seen = new Set();
+  return names.map((name) => {
+    let candidate = name;
+    const dot = name.lastIndexOf(".");
+    const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+    for (let n = 2; seen.has(candidate.toLowerCase()); n++) candidate = `${stem} (${n})${ext}`;
+    seen.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+/** French text for a failed cart photo (index is 1-based). */
+export function itemErrorMessage(index, err) {
+  if (err?.code === "no_fullsize") return `Photo ${index} non convertible (format ou taille)`;
+  if (err?.code === "not_found") return `Photo ${index} introuvable`;
+  return errorMessage(err);
+}
+
+function failure(code, message, status = 0) {
+  return { ok: false, error: { status, code }, message };
+}
+
+/**
+ * createOpener({api, openTab, attach, notify}) → {open, busy}
+ *   api: {cart(), fileBlob(path) → {type, bytes, name}, clearCart()}
+ *   openTab(url) → tabId once the page has loaded (rejects otherwise)
+ *   attach(tabId, files: [{name, type, bytes}]) → {ok, error?}
+ *   notify(step): "prepare" | "open" | "attach" | "done" (progress for the UI)
+ *   toError(err) → {status, code} (API errors as the sidebar knows them)
+ * open() never rejects; it resolves
+ *   {ok:true, warning?} or {ok:false, error:{status, code}, message}.
+ * The cart is only emptied once the content script confirmed the attachment.
+ * One operation at a time: a second open() meanwhile answers "busy".
+ */
+const defaultToError = (err) => ({ status: err?.status ?? 0, code: err?.code || "error" });
+
+export function createOpener({ api, openTab, attach, notify = () => {}, toError = defaultToError }) {
+  let running = false;
+
+  async function run() {
+    notify("prepare");
+    let cart;
+    try {
+      cart = await api.cart();
+    } catch (err) {
+      const e = toError(err);
+      return failure(e.code, errorMessage(e), e.status);
+    }
+    const items = cart?.items || [];
+    if (items.length === 0) return failure("empty", MESSAGES.empty);
+
+    // Every photo is fetched before ChatGPT is opened: nothing half-sent.
+    const files = [];
+    let total = 0;
+    for (const [i, item] of items.entries()) {
+      let file;
+      try {
+        file = await api.fileBlob(item.fileUrl);
+      } catch (err) {
+        const e = toError(err);
+        return failure(e.code, itemErrorMessage(i + 1, e), e.status);
+      }
+      total += file.bytes.byteLength;
+      if (total > MAX_TOTAL_BYTES) return failure("too_large", MESSAGES.tooLarge);
+      const type = file.type || "image/jpeg";
+      files.push({ name: file.name || `photo-${i + 1}.${EXT[type] || "jpg"}`, type, bytes: file.bytes });
+    }
+    uniqueNames(files.map((f) => f.name)).forEach((name, i) => (files[i].name = name));
+
+    notify("open");
+    let res;
+    try {
+      const tabId = await openTab(CHATGPT_URL);
+      notify("attach");
+      res = await attach(tabId, files);
+    } catch (err) {
+      res = { ok: false, error: String(err?.message || err) };
+    }
+    if (!res?.ok) {
+      console.warn("chatgpt-agent: attach failed", res?.error);
+      return failure(typeof res?.error === "string" ? res.error : "attach_failed", MESSAGES.attachFailed);
+    }
+
+    try {
+      await api.clearCart();
+    } catch (err) {
+      console.warn("chatgpt-agent: clearCart", err);
+      return { ok: true, warning: MESSAGES.notCleared };
+    }
+    return { ok: true };
+  }
+
+  return {
+    busy: () => running,
+    async open() {
+      if (running) return failure("busy", MESSAGES.busy);
+      running = true;
+      try {
+        return await run();
+      } finally {
+        running = false;
+        notify("done");
+      }
+    },
+  };
+}

@@ -41,3 +41,32 @@ make docker
 
 Images are published to `ghcr.io/rclsilver/chatgpt-agent` on every push to
 `main` (`sha-<short>`) and on `v*` tags (tag name).
+
+## Extension
+
+Firefox MV3 extension in `extension/` (`npm test`, `npx web-ext lint -s .`).
+"Ouvrir dans ChatGPT" fetches every cart photo from the service first, opens a
+new `https://chatgpt.com/` tab, injects `lib/drop.js` + `content/chatgpt.js`
+into that tab only (no static content script: the extension does nothing on
+chatgpt.com otherwise) and empties the cart once the photos show up in the
+composer. All ChatGPT selectors are in `extension/lib/drop.js` (`SELECTORS`):
+that is the file to fix when OpenAI changes the page.
+
+### Vérification manuelle (ChatGPT)
+
+Non testable en CI (il faut être connecté à ChatGPT). À refaire après chaque
+modification de `lib/drop.js` ou quand le dépôt échoue :
+
+1. Panier avec 3 photos : une photo Immich JPEG, une photo Immich HEIC (envoyée
+   en `fullsize`), une photo du téléphone.
+2. « Ouvrir dans ChatGPT » : le bouton affiche « Préparation des photos… » puis
+   « Ouverture de ChatGPT… ».
+3. Attendu : nouvel onglet chatgpt.com, nouvelle conversation avec exactement
+   3 pièces jointes (noms d'origine, la HEIC en `.jpg`), panier vide, toast
+   « Photos jointes dans ChatGPT ».
+4. Casser exprès une constante de `SELECTORS` (par ex. remplacer toutes les
+   entrées de `composer` et `prompt` par `#nope`), recharger l'extension,
+   recommencer : au bout de ~20 s le panneau affiche « Impossible de joindre
+   les photos dans ChatGPT (page modifiée ?) » et le panier est conservé.
+   Remettre la constante.
+5. Double-clic sur « Ouvrir dans ChatGPT » : un seul onglet s'ouvre.

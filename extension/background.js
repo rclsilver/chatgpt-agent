@@ -6,15 +6,18 @@
 //   {type:"getState"} → current {cart, phone} (null until known)
 // with {result} or {error:{status, code, reason?, message?}}. Binary results
 // (thumbnails) are sent as {type, bytes: ArrayBuffer}.
-//   {type:"openInChatGPT"} → {ok:true} | {ok:false, error}
+//   {type:"openInChatGPT"} → {ok:true, warning?} | {ok:false, error:{status, code}, message}
 // Every cart/phone change is broadcast to the open sidebars as
-//   {type:"state", cart, phone}.
+//   {type:"state", cart, phone}
+// and the progress of "Ouvrir dans ChatGPT" as
+//   {type:"openProgress", step:"prepare"|"open"|"attach"|"done"}.
 
 import { OIDC_CLIENT_ID, OIDC_ISSUER, SERVICE_URL } from "./lib/config.js";
 import { createSession, SignedOutError } from "./lib/auth.js";
 import { ApiError, createApi } from "./lib/api.js";
 import { createStateStore } from "./lib/state.js";
 import { createLiveEvents } from "./lib/live.js";
+import { createOpener } from "./lib/openchat.js";
 
 const fetchFn = (...args) => fetch(...args);
 
@@ -49,6 +52,61 @@ browser.storage.onChanged.addListener((changes, area) => {
 // The event page may have been suspended: reopen the stream on start-up.
 session.isSignedIn().then((signedIn) => {
   if (signedIn) live.start();
+});
+
+// ---------------------------------------------------------------- ChatGPT tab
+
+const TAB_LOAD_TIMEOUT_MS = 30_000;
+// The content script gives up after 20 s; this only guards against a tab
+// that never answers.
+const ATTACH_TIMEOUT_MS = 40_000;
+
+function withTimeout(promise, ms, code) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(code)), ms))),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Opens url in a new tab and resolves its id once it has loaded. */
+async function openTab(url) {
+  const tab = await browser.tabs.create({ url });
+  let onUpdated;
+  let onRemoved;
+  const loaded = new Promise((resolve, reject) => {
+    onUpdated = (tabId, change) => {
+      if (tabId === tab.id && change.status === "complete") resolve(tab.id);
+    };
+    onRemoved = (tabId) => {
+      if (tabId === tab.id) reject(new Error("tab_closed"));
+    };
+    browser.tabs.onUpdated.addListener(onUpdated, { tabId: tab.id, properties: ["status"] });
+    browser.tabs.onRemoved.addListener(onRemoved);
+  });
+  try {
+    // Already loaded before the listener was added?
+    const now = await browser.tabs.get(tab.id);
+    if (now.status === "complete") return tab.id;
+    return await withTimeout(loaded, TAB_LOAD_TIMEOUT_MS, "tab_timeout");
+  } finally {
+    browser.tabs.onUpdated.removeListener(onUpdated);
+    browser.tabs.onRemoved.removeListener(onRemoved);
+  }
+}
+
+/** Injects the content script into the tab and asks it to attach files. */
+async function attachInTab(tabId, files) {
+  await browser.scripting.executeScript({ target: { tabId }, files: ["/lib/drop.js", "/content/chatgpt.js"] });
+  return withTimeout(browser.tabs.sendMessage(tabId, { type: "attach", files }), ATTACH_TIMEOUT_MS, "attach_timeout");
+}
+
+const opener = createOpener({
+  api,
+  openTab,
+  attach: attachInTab,
+  toError,
+  notify: (step) => browser.runtime.sendMessage({ type: "openProgress", step }).catch(() => {}),
 });
 
 // ---------------------------------------------------------------- messages
@@ -87,9 +145,7 @@ function toError(err) {
 
 async function callApi(method, args) {
   if (!API_METHODS.has(method)) throw new Error(`unknown method ${method}`);
-  const result = await api[method](...(Array.isArray(args) ? args : []));
-  if (result instanceof Blob) return { type: result.type, bytes: await result.arrayBuffer() };
-  return result;
+  return api[method](...(Array.isArray(args) ? args : []));
 }
 
 async function auth(action) {
@@ -122,10 +178,7 @@ function fromExtensionPage(sender) {
 
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!fromExtensionPage(sender) || !msg || typeof msg !== "object") return undefined;
-  if (msg.type === "openInChatGPT") {
-    // Implemented in Task 10.
-    return Promise.resolve({ ok: false, error: "not_implemented" });
-  }
+  if (msg.type === "openInChatGPT") return opener.open();
   let work;
   if (msg.type === "api") work = () => callApi(msg.method, msg.args);
   else if (msg.type === "auth") work = () => auth(msg.action);

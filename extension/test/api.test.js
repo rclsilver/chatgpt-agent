@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createApi, ApiError, createSseParser, errorMessage } from "../lib/api.js";
+import { createApi, ApiError, createSseParser, errorMessage, filenameFromDisposition } from "../lib/api.js";
 
 function jsonResponse(status, body) {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -115,12 +115,19 @@ test("a network failure becomes ApiError status 0 code network", async () => {
   await assert.rejects(api.people(), (err) => err instanceof ApiError && err.status === 0 && err.code === "network");
 });
 
-test("fileBlob returns the bytes and only accepts /api/ paths", async () => {
-  const { calls, fetch } = recorder(() => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "Content-Type": "image/jpeg" } }));
+test("fileBlob returns the bytes, type and name, and only accepts /api/ paths", async () => {
+  const { calls, fetch } = recorder(
+    () =>
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "Content-Type": "image/jpeg", "Content-Disposition": 'attachment; filename="IMG 1.jpg"' },
+      }),
+  );
   const api = createApi({ baseUrl: base, getToken: async () => "t", fetch });
-  const blob = await api.fileBlob("/api/assets/a1/thumbnail");
-  assert.equal(blob.type, "image/jpeg");
-  assert.equal(blob.size, 3);
+  const file = await api.fileBlob("/api/assets/a1/thumbnail");
+  assert.equal(file.type, "image/jpeg");
+  assert.equal(file.name, "IMG 1.jpg");
+  assert.deepEqual([...new Uint8Array(file.bytes)], [1, 2, 3]);
   assert.equal(calls[0].url, base + "/api/assets/a1/thumbnail");
   await assert.rejects(api.fileBlob("https://evil.example/api/x"), /path/);
   await assert.rejects(api.fileBlob("//evil.example/api/x"), /path/);
@@ -240,4 +247,13 @@ test("events decodes a multi-byte character split across chunks", async () => {
   const api = createApi({ baseUrl: base, getToken: async () => "t", fetch });
   await api.events((kind, data) => got.push([kind, data]), ac.signal, { sleep: async () => {} });
   assert.deepEqual(got, [["cart", "é"]]);
+});
+
+test("filenameFromDisposition reads the forms Go writes", () => {
+  assert.equal(filenameFromDisposition("attachment; filename=IMG_0001.jpg"), "IMG_0001.jpg");
+  assert.equal(filenameFromDisposition('attachment; filename="a \\"b\\".jpg"'), 'a "b".jpg');
+  assert.equal(filenameFromDisposition("attachment; filename*=utf-8''%C3%A9t%C3%A9.jpg"), "été.jpg");
+  assert.equal(filenameFromDisposition('attachment; filename="../../etc/x.jpg"'), "x.jpg");
+  assert.equal(filenameFromDisposition("attachment"), "");
+  assert.equal(filenameFromDisposition(null), "");
 });
