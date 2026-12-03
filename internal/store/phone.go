@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -115,6 +116,36 @@ func (s *Store) DeletePhoneShot(ctx context.Context, id string) error {
 	}
 	if err := os.Remove(s.phonePath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove phone file: %w", err)
+	}
+	return nil
+}
+
+// removeOrphanPhoneFiles deletes the files of phone/ named like a photo ID
+// (canonical UUID) that have no row: AddPhoneShot writes the file before the
+// row, so a crash in between leaves one behind. Anything else is logged and
+// left alone. It runs from Open, before the store serves uploads.
+func (s *Store) removeOrphanPhoneFiles(ctx context.Context) error {
+	entries, err := os.ReadDir(s.phoneDir)
+	if err != nil {
+		return fmt.Errorf("read phone dir: %w", err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if u, err := uuid.Parse(name); err != nil || u.String() != name || !e.Type().IsRegular() {
+			slog.Warn("store: unexpected entry in phone dir left untouched", "name", name)
+			continue
+		}
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM phone_shots WHERE id = ?`, name).Scan(&n); err != nil {
+			return fmt.Errorf("check phone file %s: %w", name, err)
+		}
+		if n > 0 {
+			continue
+		}
+		if err := os.Remove(s.phonePath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove orphan phone file: %w", err)
+		}
+		slog.Info("store: removed orphan phone file", "name", name)
 	}
 	return nil
 }

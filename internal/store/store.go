@@ -62,7 +62,8 @@ type Store struct {
 }
 
 // Open opens (or creates) the database at <dataDir>/chatgpt-agent.db, creates
-// <dataDir>/phone/ and applies pending migrations.
+// <dataDir>/phone/, applies pending migrations and removes orphan phone
+// files. It must not run while another process serves the same dataDir.
 func Open(dataDir string) (*Store, error) {
 	phoneDir := filepath.Join(dataDir, "phone")
 	if err := os.MkdirAll(phoneDir, 0o750); err != nil {
@@ -83,6 +84,10 @@ func Open(dataDir string) (*Store, error) {
 	}
 	s := &Store{db: db, phoneDir: phoneDir}
 	if err := s.migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.removeOrphanPhoneFiles(context.Background()); err != nil {
 		db.Close()
 		return nil, err
 	}

@@ -3,6 +3,7 @@ package upload
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -11,19 +12,44 @@ import (
 	"time"
 )
 
+const (
+	// TokenMaxFiles and TokenMaxBytes bound what one token can store over its
+	// whole lifetime, whatever the number of requests.
+	TokenMaxFiles = 30
+	TokenMaxBytes = 300 << 20
+)
+
+var (
+	// ErrTokenExpired: the token is unknown or expired.
+	ErrTokenExpired = errors.New("upload: token expired")
+	// ErrTokenQuota: the token already stored TokenMaxFiles files or
+	// TokenMaxBytes bytes.
+	ErrTokenQuota = errors.New("upload: token quota reached")
+)
+
 // Tokens holds the phone upload tokens. They live in memory only: a restart
 // invalidates every QR code shown, and the user simply generates a new one.
 type Tokens struct {
 	ttl time.Duration
 	now func() time.Time
+	// maxFiles and maxBytes are the per-token quota (lowered in tests).
+	maxFiles int
+	maxBytes int64
 
 	mu sync.Mutex
-	m  map[string]time.Time // token → expiry
+	m  map[string]*tokenState
+}
+
+type tokenState struct {
+	expires time.Time
+	// files and bytes count what was stored or is being stored (reserved).
+	files int
+	bytes int64
 }
 
 // NewTokens returns an empty token set; each token is valid for ttl.
 func NewTokens(ttl time.Duration, now func() time.Time) *Tokens {
-	return &Tokens{ttl: ttl, now: now, m: make(map[string]time.Time)}
+	return &Tokens{ttl: ttl, now: now, maxFiles: TokenMaxFiles, maxBytes: TokenMaxBytes, m: make(map[string]*tokenState)}
 }
 
 // Issue creates a token: 32 random bytes, base64url without padding. It can
@@ -40,23 +66,81 @@ func (t *Tokens) Issue() (token string, expires time.Time) {
 	now := t.now()
 	t.purge(now)
 	expires = now.Add(t.ttl)
-	t.m[token] = expires
+	t.m[token] = &tokenState{expires: expires}
 	return token, expires
 }
 
 // Valid reports whether token was issued and has not expired.
 func (t *Tokens) Valid(token string) bool {
+	_, ok := t.Remaining(token)
+	return ok
+}
+
+// Remaining returns how long token stays valid, or false if it is not.
+func (t *Tokens) Remaining(token string) (time.Duration, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
 	t.purge(now)
-	_, ok := t.m[token]
-	return ok
+	s, ok := t.m[token]
+	if !ok {
+		return 0, false
+	}
+	return s.expires.Sub(now), true
+}
+
+// Reservation is room taken on a token's quota for one file being stored.
+type Reservation struct {
+	t     *Tokens
+	token string
+	// Bytes is the most the file may hold: the per-file limit, or less when
+	// the token's byte quota is nearly used up.
+	Bytes int64
+}
+
+// Reserve takes one file and up to maxFile bytes on token's quota. It fails
+// with ErrTokenExpired or ErrTokenQuota. The caller must call Commit or
+// Cancel exactly once.
+func (t *Tokens) Reserve(token string, maxFile int64) (*Reservation, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.purge(t.now())
+	s, ok := t.m[token]
+	if !ok {
+		return nil, ErrTokenExpired
+	}
+	left := t.maxBytes - s.bytes
+	if s.files >= t.maxFiles || left <= 0 {
+		return nil, ErrTokenQuota
+	}
+	r := &Reservation{t: t, token: token, Bytes: min(maxFile, left)}
+	s.files++
+	s.bytes += r.Bytes
+	return r, nil
+}
+
+// Commit keeps the file, which holds used bytes (≤ r.Bytes), on the quota.
+func (r *Reservation) Commit(used int64) { r.release(false, r.Bytes-used) }
+
+// Cancel gives the whole reservation back (the file was not stored).
+func (r *Reservation) Cancel() { r.release(true, r.Bytes) }
+
+func (r *Reservation) release(file bool, bytes int64) {
+	r.t.mu.Lock()
+	defer r.t.mu.Unlock()
+	s, ok := r.t.m[r.token]
+	if !ok { // expired meanwhile: nothing left to account for
+		return
+	}
+	if file {
+		s.files--
+	}
+	s.bytes -= bytes
 }
 
 func (t *Tokens) purge(now time.Time) {
-	for tok, exp := range t.m {
-		if !now.Before(exp) {
+	for tok, s := range t.m {
+		if !now.Before(s.expires) {
 			delete(t.m, tok)
 		}
 	}
@@ -178,4 +262,19 @@ func trusted(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// rateKey is the rate limit key of a client address: the address itself for
+// IPv4 (IPv4-mapped IPv6 included), its /64 prefix for IPv6, since one client
+// usually holds a whole /64.
+func rateKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	switch {
+	case parsed == nil:
+		return ip
+	case parsed.To4() != nil:
+		return parsed.To4().String()
+	default:
+		return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
 }

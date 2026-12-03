@@ -60,7 +60,7 @@ func serve() error {
 		return err
 	}
 
-	hub := events.NewHub()
+	hub := events.NewHub(st, cfg.CartMax)
 	// Upload tokens live in memory only: a restart invalidates the QR codes
 	// currently shown.
 	tokens := upload.NewTokens(cfg.UploadTTL, time.Now)

@@ -66,7 +66,7 @@ func newEnv(t *testing.T, cartMax int) *env {
 	t.Cleanup(func() { st.Close() })
 	c := &clock{t: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}
 	tokens := NewTokens(10*time.Minute, c.now)
-	h := NewHandler(tokens, st, events.NewHub(), cartMax, NewLimiter(30, 10*time.Minute, c.now))
+	h := NewHandler(tokens, st, events.NewHub(st, cartMax), cartMax, NewLimiter(30, 10*time.Minute, c.now))
 	tok, _ := tokens.Issue()
 	return &env{h: h, st: st, dataDir: dir, tokens: tokens, clock: c, token: tok}
 }
@@ -338,6 +338,7 @@ func TestUploadNoFiles(t *testing.T) {
 
 func TestUploadRateLimit(t *testing.T) {
 	e := newEnv(t, 100)
+	e.tokens.maxFiles = 100 // the rate limit, not the token quota, is under test
 	ten := make([]file, 10)
 	for i := range ten {
 		ten[i] = file{name: fmt.Sprintf("%d.jpg", i), data: jpegData}
@@ -371,6 +372,7 @@ func TestUploadRateLimit(t *testing.T) {
 
 func TestUploadRateLimitWithinRequest(t *testing.T) {
 	e := newEnv(t, 100)
+	e.tokens.maxFiles = 100 // the rate limit, not the token quota, is under test
 	files := make([]file, 32)
 	for i := range files {
 		files[i] = file{name: fmt.Sprintf("%d.jpg", i), data: jpegData}
@@ -484,4 +486,171 @@ func TestTokens(t *testing.T) {
 	if n != 1 {
 		t.Errorf("%d tokens kept, expired ones must be purged", n)
 	}
+}
+
+func manyFiles(n int, prefix string) []file {
+	files := make([]file, n)
+	for i := range files {
+		files[i] = file{name: fmt.Sprintf("%s%d.jpg", prefix, i), data: jpegData}
+	}
+	return files
+}
+
+func TestUploadTokenQuotaFiles(t *testing.T) {
+	e := newEnv(t, 100)
+	e.h.limiter = NewLimiter(1000, 10*time.Minute, e.clock.now)
+
+	decode(t, e.post(t, e.token, "", manyFiles(25, "a")...), http.StatusOK)
+	r := decode(t, e.post(t, e.token, "", manyFiles(10, "b")...), http.StatusOK)
+	if r.Stored != 5 || len(r.Rejected) != 5 {
+		t.Fatalf("apiResult = %+v", r)
+	}
+	for _, rj := range r.Rejected {
+		if rj.Error != "token_quota" {
+			t.Errorf("rejected = %+v", rj)
+		}
+	}
+	r = decode(t, e.post(t, e.token, "", file{name: "c.jpg", data: jpegData}), http.StatusTooManyRequests)
+	if r.Error != "token_quota" || r.Stored != 0 || len(r.Rejected) != 1 || r.Rejected[0].Error != "token_quota" {
+		t.Fatalf("apiResult = %+v", r)
+	}
+	shots, _ := e.st.ListPhoneShots(context.Background())
+	if len(shots) != 30 {
+		t.Errorf("stored %d, want 30", len(shots))
+	}
+	// Another token has its own quota.
+	tok, _ := e.tokens.Issue()
+	decode(t, e.post(t, tok, "", file{name: "d.jpg", data: jpegData}), http.StatusOK)
+}
+
+func TestUploadTokenQuotaBytes(t *testing.T) {
+	e := newEnv(t, 100)
+	e.tokens.maxBytes = int64(3*len(jpegData) + 100)
+
+	r := decode(t, e.post(t, e.token, "", manyFiles(4, "a")...), http.StatusOK)
+	if r.Stored != 3 || len(r.Rejected) != 1 || r.Rejected[0].Name != "a3.jpg" || r.Rejected[0].Error != "token_quota" {
+		t.Fatalf("apiResult = %+v", r)
+	}
+	r = decode(t, e.post(t, e.token, "", file{name: "b.jpg", data: jpegData}), http.StatusTooManyRequests)
+	if r.Error != "token_quota" {
+		t.Fatalf("apiResult = %+v", r)
+	}
+	// A file that does not fit is not left on disk.
+	entries, _ := os.ReadDir(filepath.Join(e.dataDir, "phone"))
+	if len(entries) != 3 {
+		t.Errorf("%d files on disk, want 3", len(entries))
+	}
+}
+
+func TestTokenQuotaDefaults(t *testing.T) {
+	tk := NewTokens(time.Minute, time.Now)
+	if tk.maxFiles != 30 || tk.maxBytes != 300*mib {
+		t.Fatalf("quota = %d files, %d bytes", tk.maxFiles, tk.maxBytes)
+	}
+}
+
+// clockHook advances the clock when the body reader reaches it.
+type clockHook struct {
+	c *clock
+	d time.Duration
+}
+
+func (h clockHook) Read([]byte) (int, error) {
+	h.c.add(h.d)
+	return 0, io.EOF
+}
+
+// The token expires while a request is being read: the parts that follow are
+// rejected.
+func TestUploadExpiresMidRequest(t *testing.T) {
+	e := newEnv(t, 10)
+	body, ct := multipartBody(t, file{name: "a.jpg", data: jpegData}, file{name: "b.jpg", data: jpegData}, file{name: "c.jpg", data: jpegData})
+	raw, _ := io.ReadAll(body)
+	boundary := "--" + strings.TrimPrefix(ct, "multipart/form-data; boundary=")
+	second := bytes.Index(raw[len(boundary):], []byte(boundary)) + len(boundary)
+	// Clock moves past expiry once the first part's content was read.
+	r := io.MultiReader(bytes.NewReader(raw[:second]), clockHook{e.clock, 11 * time.Minute}, bytes.NewReader(raw[second:]))
+	req := httptest.NewRequest("POST", "/u/"+e.token, r)
+	req.Header.Set("Content-Type", ct)
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, req)
+	res := decode(t, w, http.StatusOK)
+	if res.Stored != 1 || len(res.Rejected) != 2 || res.Rejected[0].Name != "b.jpg" ||
+		res.Rejected[0].Error != "expired" || res.Rejected[1].Error != "expired" {
+		t.Fatalf("apiResult = %+v", res)
+	}
+
+	// Nothing stored at all: 410.
+	e2 := newEnv(t, 10)
+	body, ct = multipartBody(t, file{name: "a.jpg", data: jpegData})
+	req = httptest.NewRequest("POST", "/u/"+e2.token, io.MultiReader(clockHook{e2.clock, 11 * time.Minute}, body))
+	req.Header.Set("Content-Type", ct)
+	w = httptest.NewRecorder()
+	e2.h.ServeHTTP(w, req)
+	if res := decode(t, w, http.StatusGone); res.Error != "expired" || len(res.Rejected) != 1 {
+		t.Fatalf("apiResult = %+v", res)
+	}
+	e2.wantNothingStored(t)
+}
+
+// deadlineRecorder records the read deadline set through ResponseController.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.deadline = t
+	return nil
+}
+
+func TestUploadReadDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		elapsed, want time.Duration
+	}{
+		{0, 10 * time.Minute},              // 10 min left + 1 min > 10 min
+		{7 * time.Minute, 4 * time.Minute}, // 3 min left + 1 min
+		{9*time.Minute + 30*time.Second, 90 * time.Second},
+	} {
+		e := newEnv(t, 10)
+		e.clock.add(tc.elapsed)
+		body, ct := multipartBody(t, file{name: "a.jpg", data: jpegData})
+		req := httptest.NewRequest("POST", "/u/"+e.token, body)
+		req.Header.Set("Content-Type", ct)
+		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		before := time.Now()
+		e.h.ServeHTTP(w, req)
+		decode(t, w.ResponseRecorder, http.StatusOK)
+		got := w.deadline.Sub(before)
+		if got < tc.want || got > tc.want+5*time.Second {
+			t.Errorf("elapsed %v: read deadline in %v, want %v", tc.elapsed, got, tc.want)
+		}
+	}
+}
+
+func TestRateKey(t *testing.T) {
+	cases := []struct{ ip, want string }{
+		{"192.0.2.1", "192.0.2.1"},
+		{"2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"},
+		{"2001:db8:1:2::ffff", "2001:db8:1:2::/64"},
+		{"::ffff:192.0.2.1", "192.0.2.1"},
+		{"not-an-ip", "not-an-ip"},
+	}
+	for _, c := range cases {
+		if got := rateKey(c.ip); got != c.want {
+			t.Errorf("rateKey(%q) = %q, want %q", c.ip, got, c.want)
+		}
+	}
+}
+
+func TestUploadRateLimitIPv6Prefix(t *testing.T) {
+	e := newEnv(t, 100)
+	e.h.limiter = NewLimiter(1, 10*time.Minute, e.clock.now)
+	one := file{name: "a.jpg", data: jpegData}
+	decode(t, e.post(t, e.token, "[2001:db8:0:1::1]:1000", one), http.StatusOK)
+	decode(t, e.post(t, e.token, "[2001:db8:0:1:ffff::9]:1000", one), http.StatusTooManyRequests) // same /64
+	decode(t, e.post(t, e.token, "[2001:db8:0:2::1]:1000", one), http.StatusOK)                   // other /64
+	decode(t, e.post(t, e.token, "192.0.2.1:1000", one), http.StatusOK)
+	decode(t, e.post(t, e.token, "192.0.2.2:1000", one), http.StatusOK) // IPv4: full address
+	decode(t, e.post(t, e.token, "192.0.2.1:2000", one), http.StatusTooManyRequests)
 }

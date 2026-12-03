@@ -327,3 +327,51 @@ func TestOpenConcurrentMigrations(t *testing.T) {
 		}
 	}
 }
+
+// Files left in phone/ by a crash (written, no row) are removed on Open;
+// anything that is not a phone photo file is left alone.
+func TestOpenRemovesOrphanPhoneFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := s.AddPhoneShot(ctx, "a.jpg", "image/jpeg", strings.NewReader("kept"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	phone := filepath.Join(dir, "phone")
+	orphan := "0b7f3c1e-2d4a-4e5f-9a8b-7c6d5e4f3a2b"
+	others := []string{"notes.txt", "0B7F3C1E-2D4A-4E5F-9A8B-7C6D5E4F3A2C", "{0b7f3c1e-2d4a-4e5f-9a8b-7c6d5e4f3a2d}"}
+	for _, name := range append([]string{orphan}, others...) {
+		if err := os.WriteFile(filepath.Join(phone, name), []byte("x"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subdir := "1b7f3c1e-2d4a-4e5f-9a8b-7c6d5e4f3a2b"
+	if err := os.Mkdir(filepath.Join(phone, subdir), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := os.Stat(filepath.Join(phone, orphan)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("orphan still there (%v)", err)
+	}
+	for _, name := range append(others, kept.ID, subdir) {
+		if _, err := os.Stat(filepath.Join(phone, name)); err != nil {
+			t.Errorf("%s removed: %v", name, err)
+		}
+	}
+	_, f, err := s.OpenPhoneShot(ctx, kept.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+}

@@ -102,7 +102,7 @@ func newEnvCfg(t *testing.T, h http.HandlerFunc, cfg config.Config) *env {
 	}
 	t.Cleanup(func() { st.Close() })
 
-	hub := events.NewHub()
+	hub := events.NewHub(st, cfg.CartMax)
 	handler := New(Deps{
 		Store:  st,
 		Immich: immich.New(f.srv.URL, "key", f.srv.Client()),

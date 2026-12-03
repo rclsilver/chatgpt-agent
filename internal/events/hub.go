@@ -3,12 +3,15 @@
 package events
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/rclsilver/chatgpt-agent/internal/store"
 )
 
 // Event kinds.
@@ -28,32 +31,50 @@ const (
 
 // Hub broadcasts events to every connected /api/events stream.
 type Hub struct {
+	// st and cartMax build the views: published by PublishCart/PublishPhone
+	// and sent first to every new stream. st may be nil (no views).
+	st      *store.Store
+	cartMax int
+
 	mu     sync.Mutex
 	subs   map[chan []byte]struct{}
 	closed bool
 	ping   time.Duration
 
-	// viewMu serializes "read state, publish it" so that the last event of a
-	// kind always reflects the latest change.
+	// viewMu serializes "read state, publish it" (and "read state, subscribe")
+	// so that the last event of a kind always reflects the latest change, and
+	// a subscriber never receives a view older than its initial snapshot.
 	viewMu sync.Mutex
 }
 
-// NewHub returns an empty Hub.
-func NewHub() *Hub {
-	return &Hub{subs: make(map[chan []byte]struct{}), ping: pingInterval}
+// NewHub returns an empty Hub reading its views from st (nil: Publish only);
+// cartMax is the configured cart size reported in the cart view.
+func NewHub(st *store.Store, cartMax int) *Hub {
+	return &Hub{st: st, cartMax: cartMax, subs: make(map[chan []byte]struct{}), ping: pingInterval}
+}
+
+// encode formats one SSE event.
+func encode(kind string, payload any) ([]byte, error) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return []byte("event: " + kind + "\ndata: " + string(data) + "\n\n"), nil
 }
 
 // Publish sends one event to every subscriber without blocking: a subscriber
 // whose buffer is full is dropped and its stream closed (EventSource then
 // reconnects and the extension reloads the state).
 func (h *Hub) Publish(kind string, payload any) {
-	data, err := json.Marshal(payload)
+	msg, err := encode(kind, payload)
 	if err != nil {
 		slog.Error("events: encode payload", "kind", kind, "err", err)
 		return
 	}
-	msg := []byte("event: " + kind + "\ndata: " + string(data) + "\n\n")
+	h.broadcast(msg)
+}
 
+func (h *Hub) broadcast(msg []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ch := range h.subs {
@@ -78,15 +99,29 @@ func (h *Hub) Close() {
 	}
 }
 
-func (h *Hub) subscribe() (chan []byte, bool) {
+var errClosed = errors.New("events: hub closed")
+
+// subscribe registers a new subscriber whose buffer already holds the current
+// views. The snapshot is read and queued under viewMu, so any view published
+// afterwards is queued after it.
+func (h *Hub) subscribe(ctx context.Context) (chan []byte, error) {
+	h.viewMu.Lock()
+	defer h.viewMu.Unlock()
+	initial, err := h.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return nil, false
+		return nil, errClosed
 	}
 	ch := make(chan []byte, bufferSize)
+	for _, msg := range initial {
+		ch <- msg // fits: len(initial) < bufferSize
+	}
 	h.subs[ch] = struct{}{}
-	return ch, true
+	return ch, nil
 }
 
 // unsubscribe removes ch unless Publish or Close already did (and closed it).
@@ -105,15 +140,21 @@ func (h *Hub) subscribers() int {
 	return len(h.subs)
 }
 
-// ServeHTTP streams events until the client goes away, the subscriber is
-// dropped or the hub is closed. Headers are flushed once subscribed, so a
-// client that received them will see every later event.
+// ServeHTTP streams the current "cart" and "phone" views, then every later
+// event, until the client goes away, the subscriber is dropped or the hub is
+// closed.
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ch, ok := h.subscribe()
-	if !ok {
+	ch, err := h.subscribe(r.Context())
+	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"shutting_down"}` + "\n"))
+		if errors.Is(err, errClosed) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"shutting_down"}` + "\n"))
+			return
+		}
+		slog.Error("events: initial views", "err", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal"}` + "\n"))
 		return
 	}
 	defer h.unsubscribe(ch)

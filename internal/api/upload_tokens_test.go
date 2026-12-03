@@ -30,7 +30,7 @@ func TestUploadEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	hub := events.NewHub()
+	hub := events.NewHub(st, 10)
 	tokens := upload.NewTokens(10*time.Minute, time.Now)
 
 	var handler http.Handler
@@ -79,6 +79,17 @@ func TestUploadEndToEnd(t *testing.T) {
 		}
 		close(evc)
 	}()
+	// The stream starts with the current (empty) views.
+	for _, want := range []string{events.KindCart, events.KindPhone} {
+		select {
+		case ev := <-evc:
+			if ev[0] != want || (want == events.KindCart && !strings.Contains(ev[1], `"items":[]`)) || (want == events.KindPhone && ev[1] != "[]") {
+				t.Fatalf("initial event %v, want empty %s", ev, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no initial %s event", want)
+		}
+	}
 
 	// 1. The extension asks for a QR code.
 	if resp := do("POST", srv.URL+"/api/upload-tokens", nil, nil); resp.StatusCode != http.StatusUnauthorized {

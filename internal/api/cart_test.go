@@ -41,7 +41,7 @@ func (e *env) events(t *testing.T) func() (string, string) {
 			lines <- sc.Text()
 		}
 	}()
-	return func() (string, string) {
+	next := func() (string, string) {
 		t.Helper()
 		var kind, data string
 		for {
@@ -63,6 +63,13 @@ func (e *env) events(t *testing.T) func() (string, string) {
 			}
 		}
 	}
+	// Every stream starts with the current views.
+	for _, want := range []string{"cart", "phone"} {
+		if kind, _ := next(); kind != want {
+			t.Fatalf("initial event %q, want %q", kind, want)
+		}
+	}
+	return next
 }
 
 type cartViewJSON struct {
@@ -277,10 +284,21 @@ func TestPhoneFile(t *testing.T) {
 		t.Errorf("Content-Length = %q", h.Get("Content-Length"))
 	}
 
-	// A stored type that is not a valid media type is never echoed.
-	bad := e.addPhone(t, "x", "text/html\r\nX: y", "B")
-	if got := e.do("GET", "/api/phone/"+bad+"/file", "").Header().Get("Content-Type"); got != "application/octet-stream" {
-		t.Errorf("Content-Type for bad type = %q", got)
+	// Only the three accepted image types are echoed, without parameters.
+	for _, tc := range []struct{ stored, want string }{
+		{"image/jpeg", "image/jpeg"},
+		{"image/webp", "image/webp"},
+		{"text/html\r\nX: y", "application/octet-stream"},
+		{"text/html", "application/octet-stream"},
+		{"image/svg+xml", "application/octet-stream"},
+		{"image/png; charset=utf-8", "application/octet-stream"},
+		{"IMAGE/PNG", "application/octet-stream"},
+		{"image/gif", "application/octet-stream"},
+	} {
+		id := e.addPhone(t, "x", tc.stored, "B")
+		if got := e.do("GET", "/api/phone/"+id+"/file", "").Header().Get("Content-Type"); got != tc.want {
+			t.Errorf("stored %q: Content-Type = %q, want %q", tc.stored, got, tc.want)
+		}
 	}
 
 	wantError(t, e.do("GET", "/api/phone/"+assetA+"/file", ""), http.StatusNotFound, "not_found")

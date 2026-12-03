@@ -3,11 +3,15 @@ package events
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rclsilver/chatgpt-agent/internal/store"
 )
 
 // sseClient is one open /events stream.
@@ -85,7 +89,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 }
 
 func TestHubDeliversToSubscriber(t *testing.T) {
-	h := NewHub()
+	h := NewHub(nil, 0)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close) // after the clients (cleanups run last-in first-out)
 
@@ -123,7 +127,7 @@ func TestHubDeliversToSubscriber(t *testing.T) {
 }
 
 func TestHubPing(t *testing.T) {
-	h := NewHub()
+	h := NewHub(nil, 0)
 	h.ping = 10 * time.Millisecond
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close) // after the clients (cleanups run last-in first-out)
@@ -136,10 +140,10 @@ func TestHubPing(t *testing.T) {
 
 // A subscriber that does not keep up is dropped; Publish never blocks.
 func TestHubDropsSlowSubscriber(t *testing.T) {
-	h := NewHub()
-	ch, ok := h.subscribe()
-	if !ok {
-		t.Fatal("subscribe refused")
+	h := NewHub(nil, 0)
+	ch, err := h.subscribe(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -168,7 +172,7 @@ func TestHubDropsSlowSubscriber(t *testing.T) {
 
 // The stream of a dropped subscriber ends, so that EventSource reconnects.
 func TestHubDroppedStreamEnds(t *testing.T) {
-	h := NewHub()
+	h := NewHub(nil, 0)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close) // after the clients (cleanups run last-in first-out)
 	c := connect(t, srv.URL)
@@ -196,7 +200,7 @@ func TestHubDroppedStreamEnds(t *testing.T) {
 }
 
 func TestHubClose(t *testing.T) {
-	h := NewHub()
+	h := NewHub(nil, 0)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close) // after the clients (cleanups run last-in first-out)
 	connect(t, srv.URL)
@@ -219,7 +223,7 @@ func TestHubClose(t *testing.T) {
 
 // The server's WriteTimeout must not cut long-lived streams.
 func TestHubIgnoresServerWriteTimeout(t *testing.T) {
-	h := NewHub()
+	h := NewHub(nil, 0)
 	srv := httptest.NewUnstartedServer(h)
 	srv.Config.WriteTimeout = 100 * time.Millisecond
 	srv.Start()
@@ -229,6 +233,129 @@ func TestHubIgnoresServerWriteTimeout(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	h.Publish("cart", 1)
 	if got := c.next(t); got != "event: cart\ndata: 1\n" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+// parseEvent splits an SSE block into kind and data.
+func parseEvent(t *testing.T, block string) (string, string) {
+	t.Helper()
+	var kind, data string
+	for _, l := range strings.Split(strings.TrimSuffix(block, "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(l, "event: "):
+			kind = strings.TrimPrefix(l, "event: ")
+		case strings.HasPrefix(l, "data: "):
+			data = strings.TrimPrefix(l, "data: ")
+		}
+	}
+	return kind, data
+}
+
+// A new stream first receives the current cart and phone views.
+func TestHubInitialSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	shot, err := st.AddPhoneShot(ctx, "a.jpg", "image/jpeg", strings.NewReader("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddToCart(ctx, "phone", shot.ID, 5); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHub(st, 5)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	c := connect(t, srv.URL)
+	kind, data := parseEvent(t, c.next(t))
+	var cart Cart
+	if err := json.Unmarshal([]byte(data), &cart); kind != KindCart || err != nil ||
+		len(cart.Items) != 1 || cart.Items[0].Ref != shot.ID || cart.Max != 5 {
+		t.Fatalf("first event %q %s (%v)", kind, data, err)
+	}
+	kind, data = parseEvent(t, c.next(t))
+	var phone []PhoneShot
+	if err := json.Unmarshal([]byte(data), &phone); kind != KindPhone || err != nil ||
+		len(phone) != 1 || phone[0].ID != shot.ID {
+		t.Fatalf("second event %q %s (%v)", kind, data, err)
+	}
+
+	h.Publish(KindCart, 1)
+	if got := c.next(t); got != "event: cart\ndata: 1\n" {
+		t.Fatalf("then got %q", got)
+	}
+}
+
+// Changes published while clients connect are never delivered before the
+// snapshot: each client sees a non-decreasing cart size, ending at the last.
+func TestHubSnapshotOrdering(t *testing.T) {
+	ctx := context.Background()
+	st := openStore(t)
+	const n = bufferSize - 4 // with the 2 snapshot events, no client is dropped
+	h := NewHub(st, 100)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < n; i++ {
+			if _, err := st.AddToCart(ctx, "immich", fmt.Sprintf("00000000-0000-4000-8000-%012d", i), 100); err != nil {
+				t.Error(err)
+				return
+			}
+			h.PublishCart(ctx)
+		}
+	}()
+	var clients []*sseClient
+	for i := 0; i < 8; i++ {
+		clients = append(clients, connect(t, srv.URL))
+	}
+	<-done
+
+	for i, c := range clients {
+		last := -1
+		for first := true; last < n; first = false {
+			kind, data := parseEvent(t, c.next(t))
+			if first && kind != KindCart {
+				t.Fatalf("client %d: first event %q", i, kind)
+			}
+			if kind != KindCart {
+				continue
+			}
+			var cart Cart
+			if err := json.Unmarshal([]byte(data), &cart); err != nil {
+				t.Fatal(err)
+			}
+			if len(cart.Items) < last {
+				t.Fatalf("client %d: cart went from %d to %d items", i, last, len(cart.Items))
+			}
+			last = len(cart.Items)
+		}
+	}
+}
+
+// Without a store, streams start empty (no snapshot) and Publish* are no-ops.
+func TestHubWithoutStore(t *testing.T) {
+	h := NewHub(nil, 0)
+	h.PublishCart(context.Background())
+	h.PublishPhone(context.Background())
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := connect(t, srv.URL)
+	h.Publish(KindPhone, 2)
+	if got := c.next(t); got != "event: phone\ndata: 2\n" {
 		t.Fatalf("got %q", got)
 	}
 }

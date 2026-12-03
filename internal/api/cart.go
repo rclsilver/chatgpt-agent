@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"strconv"
 	"time"
@@ -52,7 +51,7 @@ func (s *server) addToCart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	s.Events.PublishCart(r.Context(), s.Store, s.Cfg.CartMax)
+	s.Events.PublishCart(r.Context())
 	view, err := events.CartView(r.Context(), s.Store, s.Cfg.CartMax)
 	if err != nil {
 		writeError(w, r, err)
@@ -69,7 +68,7 @@ func (s *server) removeFromCart(w http.ResponseWriter, r *http.Request) {
 	}
 	err = s.Store.RemoveFromCart(r.Context(), id)
 	if err == nil {
-		s.Events.PublishCart(r.Context(), s.Store, s.Cfg.CartMax)
+		s.Events.PublishCart(r.Context())
 	}
 	noContentUnlessFailed(w, r, err)
 }
@@ -79,7 +78,7 @@ func (s *server) clearCart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	s.Events.PublishCart(r.Context(), s.Store, s.Cfg.CartMax)
+	s.Events.PublishCart(r.Context())
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -91,6 +90,10 @@ func (s *server) listPhone(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, list)
 }
+
+// servedPhoneTypes are the stored types echoed verbatim as Content-Type; any
+// other value (even with parameters) is served as application/octet-stream.
+var servedPhoneTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true}
 
 // phoneFile serves a phone photo with its stored type (validated) and a
 // sanitized attachment name; nosniff keeps browsers from guessing another type.
@@ -108,8 +111,8 @@ func (s *server) phoneFile(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 
 	ct := "application/octet-stream"
-	if mt, params, err := mime.ParseMediaType(shot.MimeType); err == nil {
-		ct = mime.FormatMediaType(mt, params)
+	if servedPhoneTypes[shot.MimeType] {
+		ct = shot.MimeType
 	}
 	h := w.Header()
 	h.Set("Content-Type", ct)
@@ -136,8 +139,8 @@ func (s *server) deletePhone(w http.ResponseWriter, r *http.Request) {
 	// A failure to remove the file comes after the rows are gone: publish
 	// unless nothing was there.
 	if !errors.Is(err, store.ErrNotFound) {
-		s.Events.PublishPhone(r.Context(), s.Store)
-		s.Events.PublishCart(r.Context(), s.Store, s.Cfg.CartMax)
+		s.Events.PublishPhone(r.Context())
+		s.Events.PublishCart(r.Context())
 	}
 	noContentUnlessFailed(w, r, err)
 }

@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -72,27 +73,66 @@ func PhoneView(ctx context.Context, st *store.Store) ([]PhoneShot, error) {
 	return out, nil
 }
 
-// PublishCart publishes the current cart. Errors are logged: the change itself
-// already succeeded, and clients resync when they reconnect.
-func (h *Hub) PublishCart(ctx context.Context, st *store.Store, max int) {
-	h.viewMu.Lock()
-	defer h.viewMu.Unlock()
-	c, err := CartView(context.WithoutCancel(ctx), st, max)
+// cartEvent encodes the current cart as a "cart" event.
+func (h *Hub) cartEvent(ctx context.Context) ([]byte, error) {
+	c, err := CartView(ctx, h.st, h.cartMax)
 	if err != nil {
-		slog.Error("events: read cart", "err", err)
-		return
+		return nil, fmt.Errorf("read cart: %w", err)
 	}
-	h.Publish(KindCart, c)
+	return encode(KindCart, c)
+}
+
+// phoneEvent encodes the current phone photo list as a "phone" event.
+func (h *Hub) phoneEvent(ctx context.Context) ([]byte, error) {
+	p, err := PhoneView(ctx, h.st)
+	if err != nil {
+		return nil, fmt.Errorf("read phone photos: %w", err)
+	}
+	return encode(KindPhone, p)
+}
+
+// PublishCart publishes the current cart. Errors are logged: the change itself
+// already succeeded, and clients resync when they reconnect. It does nothing
+// when the hub has no store.
+func (h *Hub) PublishCart(ctx context.Context) {
+	h.publishView(ctx, h.cartEvent)
 }
 
 // PublishPhone publishes the current phone photo list.
-func (h *Hub) PublishPhone(ctx context.Context, st *store.Store) {
-	h.viewMu.Lock()
-	defer h.viewMu.Unlock()
-	p, err := PhoneView(context.WithoutCancel(ctx), st)
-	if err != nil {
-		slog.Error("events: read phone photos", "err", err)
+func (h *Hub) PublishPhone(ctx context.Context) {
+	h.publishView(ctx, h.phoneEvent)
+}
+
+// publishView reads a view and broadcasts it under viewMu, so that the last
+// event of a kind always reflects the latest change and a new subscriber's
+// snapshot (also taken under viewMu) is never followed by an older view.
+func (h *Hub) publishView(ctx context.Context, build func(context.Context) ([]byte, error)) {
+	if h.st == nil {
 		return
 	}
-	h.Publish(KindPhone, p)
+	h.viewMu.Lock()
+	defer h.viewMu.Unlock()
+	msg, err := build(context.WithoutCancel(ctx))
+	if err != nil {
+		slog.Error("events: publish view", "err", err)
+		return
+	}
+	h.broadcast(msg)
+}
+
+// snapshot returns the "cart" then "phone" events describing the current
+// state; the caller holds viewMu.
+func (h *Hub) snapshot(ctx context.Context) ([][]byte, error) {
+	if h.st == nil {
+		return nil, nil
+	}
+	c, err := h.cartEvent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p, err := h.phoneEvent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return [][]byte{c, p}, nil
 }

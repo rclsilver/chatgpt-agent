@@ -30,8 +30,11 @@ const (
 	// multipart overhead.
 	maxRequestBytes = 10*MaxFileBytes + 1<<20
 	// readTimeout bounds the time to receive one POST body, so that a client
-	// trickling bytes cannot hold a connection forever.
+	// trickling bytes cannot hold a connection forever. It is shortened to
+	// the token's remaining lifetime plus readGrace: parts arriving after
+	// expiry are rejected anyway.
 	readTimeout = 10 * time.Minute
+	readGrace   = time.Minute
 	// maxNameRunes bounds the stored file name.
 	maxNameRunes = 200
 	sniffLen     = 512
@@ -62,6 +65,7 @@ const (
 	errTooLarge        = "too_large"
 	errRateLimited     = "rate_limited"
 	errExpired         = "expired"
+	errTokenQuota      = "token_quota"
 	errInvalidBody     = "invalid_body"
 	errNoFiles         = "no_files"
 	errInternal        = "internal"
@@ -136,27 +140,32 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // upload stores every "photos" part of a multipart body, streaming each one
-// to disk. A part is accepted when its first 512 bytes sniff as JPEG, PNG or
-// WebP (the client's Content-Type is ignored) and it holds at most
-// MaxFileBytes; each stored photo is then added to the cart unless the cart is
-// full. Every file part counts toward the per-IP rate limit.
+// to disk. A part is accepted when the token is still valid and within its
+// quota when the part starts (TokenMaxFiles / TokenMaxBytes over the token's
+// lifetime), its first 512 bytes sniff as JPEG, PNG or WebP (the client's
+// Content-Type is ignored) and it holds at most MaxFileBytes; each stored
+// photo is then added to the cart unless the cart is full. Every file part
+// within the token's validity and quota counts toward the per-client rate
+// limit (per IPv4 address or IPv6 /64).
 //
 // The answer is 200 when at least one photo was stored; otherwise the status
 // of the first problem (415 unsupported_type, 413 too_large, 429
-// rate_limited, 400 invalid_body / no_files).
+// rate_limited / token_quota, 410 expired, 400 invalid_body / no_files).
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
-	if !h.tokens.Valid(r.PathValue("token")) {
+	token := r.PathValue("token")
+	remaining, ok := h.tokens.Remaining(token)
+	if !ok {
 		writeJSON(w, http.StatusGone, result{Error: errExpired, Rejected: []rejection{}})
 		return
 	}
-	ip := clientIP(r)
-	if ok, wait := h.limiter.Check(ip); !ok {
+	key := rateKey(clientIP(r))
+	if ok, wait := h.limiter.Check(key); !ok {
 		h.rateLimited(w, wait)
 		return
 	}
 
 	rc := http.NewResponseController(w)
-	if err := rc.SetReadDeadline(time.Now().Add(readTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	if err := rc.SetReadDeadline(time.Now().Add(min(readTimeout, remaining+readGrace))); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		slog.Warn("upload: set read deadline", "err", err)
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxBody)
@@ -192,13 +201,26 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		name := part.FileName()
-		if ok, wait := h.limiter.Allow(ip); !ok {
+		// The token may have expired, or its quota been used (possibly by a
+		// concurrent request), since the request started.
+		resv, err := h.tokens.Reserve(token, MaxFileBytes)
+		if err != nil {
+			code := errExpired
+			if errors.Is(err, ErrTokenQuota) {
+				code = errTokenQuota
+			}
+			reject(name, code)
+			part.Close()
+			continue
+		}
+		if ok, wait := h.limiter.Allow(key); !ok {
+			resv.Cancel()
 			rateWait = wait
 			reject(name, errRateLimited)
 			part.Close()
 			continue
 		}
-		code, err := h.storePart(r, part, name, &res)
+		code, err := h.storePart(r, part, name, resv, &res)
 		part.Close()
 		if err != nil {
 			fatal = bodyError(err)
@@ -213,8 +235,8 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if res.Stored > 0 {
-		h.hub.PublishPhone(r.Context(), h.st)
-		h.hub.PublishCart(r.Context(), h.st, h.cartMax)
+		h.hub.PublishPhone(r.Context())
+		h.hub.PublishCart(r.Context())
 	}
 
 	switch {
@@ -232,6 +254,12 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	case firstErr == errUnsupportedType:
 		res.Error = errUnsupportedType
 		writeJSON(w, http.StatusUnsupportedMediaType, res)
+	case firstErr == errExpired:
+		res.Error = errExpired
+		writeJSON(w, http.StatusGone, res)
+	case firstErr == errTokenQuota:
+		res.Error = errTokenQuota
+		writeJSON(w, http.StatusTooManyRequests, res)
 	case firstErr == errRateLimited:
 		h.rateLimited(w, rateWait)
 	default:
@@ -260,11 +288,19 @@ func bodyError(err error) string {
 
 var errStore = errors.New("upload: store")
 
-// storePart sniffs and stores one file part. It returns a rejection code for
+// storePart sniffs and stores one file part, within resv (committed when the
+// photo is stored, cancelled otherwise). It returns a rejection code for
 // this file only (the next parts can still be read), or an error when the
 // request must stop: a broken or oversized body, or a storage failure
 // (wrapped in errStore). A rejected file leaves nothing on disk.
-func (h *Handler) storePart(r *http.Request, part *multipart.Part, name string, res *result) (string, error) {
+func (h *Handler) storePart(r *http.Request, part *multipart.Part, name string, resv *Reservation, res *result) (string, error) {
+	stored := false
+	defer func() {
+		if !stored {
+			resv.Cancel()
+		}
+	}()
+
 	head := make([]byte, sniffLen)
 	n, err := io.ReadFull(part, head)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -277,12 +313,15 @@ func (h *Handler) storePart(r *http.Request, part *multipart.Part, name string, 
 		return errUnsupportedType, nil
 	}
 
-	src := &capReader{r: io.MultiReader(bytes.NewReader(head), part), left: MaxFileBytes}
+	src := &capReader{r: io.MultiReader(bytes.NewReader(head), part), left: resv.Bytes}
 	shot, err := h.st.AddPhoneShot(r.Context(), storedName(name, ext), mimeType, src)
 	if err != nil {
 		switch {
 		case errors.Is(err, errFileTooLarge):
 			// The rest of this part is skipped by NextPart.
+			if resv.Bytes < MaxFileBytes {
+				return errTokenQuota, nil
+			}
 			return errTooLarge, nil
 		case src.readErr != nil:
 			return "", src.readErr
@@ -291,6 +330,8 @@ func (h *Handler) storePart(r *http.Request, part *multipart.Part, name string, 
 			return "", errors.Join(errStore, err)
 		}
 	}
+	stored = true
+	resv.Commit(shot.Size)
 	res.Stored++
 
 	_, err = h.st.AddToCart(r.Context(), "phone", shot.ID, h.cartMax)
