@@ -191,8 +191,8 @@ home-deployment-kubernetes/apps/
 
 **Interfaces:**
 - Produces: `events.NewHub() *Hub`; `(*Hub).Publish(kind string, payload any)`; `(*Hub).ServeHTTP` (SSE: `event: <kind>\ndata: <json>\n\n`, `: ping` comment every 25 s, `Content-Type: text/event-stream`, `X-Accel-Buffering: no`). Kinds: `cart` (payload = full cart view), `phone` (payload = full phone list).
-- Cart view JSON (used by extension): `{"items":[{"id":int,"kind":"immich"|"phone","ref":string,"thumbUrl":string,"fileUrl":string}],"max":int}` where URLs are API paths (`/api/assets/{ref}/thumbnail` / `/api/phone/{ref}/file`).
-- Routes: `GET /api/cart`; `POST /api/cart` `{"kind","ref"}` → 201 view or 409 `cart_full`; `DELETE /api/cart/{id}`; `DELETE /api/cart`; `GET /api/phone` → `[{"id","createdAt","fileUrl"}]`; `GET /api/phone/{id}/file`; `DELETE /api/phone/{id}`; `GET /api/events`. Every mutation publishes the new `cart` and/or `phone` view.
+- Cart view JSON (used by extension): `{"items":[{"id":int,"kind":"immich"|"phone","ref":string,"thumbUrl":string,"fileUrl":string}],"max":int}` where URLs are API paths (`/api/assets/{ref}/thumbnail` / `/api/phone/{ref}/thumbnail` for `thumbUrl`, `/api/assets/{ref}/file` / `/api/phone/{ref}/file` for `fileUrl`).
+- Routes: `GET /api/cart`; `POST /api/cart` `{"kind","ref"}` → 201 view or 409 `cart_full`; `DELETE /api/cart/{id}`; `DELETE /api/cart`; `GET /api/phone` → `[{"id","createdAt","thumbUrl","fileUrl"}]`; `GET /api/phone/{id}/file`; `GET /api/phone/{id}/thumbnail` → JPEG, longest side 512 px, made on first request and cached as `<dataDir>/phone/<id>.thumb.jpg` (deleted with the photo; refuses undecodable images or images over 50 megapixels with 422 `invalid_image`); `DELETE /api/phone/{id}`; `GET /api/events`. Every mutation publishes the new `cart` and/or `phone` view.
 
 - [ ] **Step 1: Failing tests**: `TestHubDeliversToSubscriber` (two subscribers both get the event; disconnected one is removed); `TestCartAddPublishes` (POST → subscriber receives `cart` event with 1 item); `TestCartFull409`; `TestCartRejectsUnknownKind` (400).
 - [ ] **Step 2:** Run → FAIL. **Step 3:** Implement. **Step 4:** `go test ./... -race` → PASS.

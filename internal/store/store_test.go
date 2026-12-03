@@ -197,6 +197,55 @@ func TestPhoneShotDeleteRemovesFromCart(t *testing.T) {
 	}
 }
 
+func TestPhoneThumbnail(t *testing.T) {
+	ctx := context.Background()
+	s, dir := openTemp(t)
+	shot, err := s.AddPhoneShot(ctx, "a.jpg", "image/jpeg", strings.NewReader("jpegdata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.OpenPhoneThumbnail(ctx, shot.ID); !errors.Is(err, ErrNoThumbnail) {
+		t.Fatalf("OpenPhoneThumbnail before save = %v, want ErrNoThumbnail", err)
+	}
+	if err := s.SavePhoneThumbnail(ctx, shot.ID, []byte("thumb")); err != nil {
+		t.Fatalf("SavePhoneThumbnail: %v", err)
+	}
+	thumb := filepath.Join(dir, "phone", shot.ID+".thumb.jpg")
+	if fi, err := os.Stat(thumb); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Fatalf("thumbnail file: %v %v", fi, err)
+	}
+	f, err := s.OpenPhoneThumbnail(ctx, shot.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(f)
+	f.Close()
+	if string(data) != "thumb" {
+		t.Fatalf("thumbnail = %q", data)
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, "phone"))
+	if len(entries) != 2 {
+		t.Errorf("phone dir holds %d entries, want 2 (no temporary file left)", len(entries))
+	}
+
+	if err := s.DeletePhoneShot(ctx, shot.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(thumb); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("thumbnail still there after delete (%v)", err)
+	}
+	if _, err := s.OpenPhoneThumbnail(ctx, shot.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("OpenPhoneThumbnail deleted = %v, want ErrNotFound", err)
+	}
+	// A thumbnail finished after the shot was deleted is not kept.
+	if err := s.SavePhoneThumbnail(ctx, shot.ID, []byte("late")); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SavePhoneThumbnail deleted = %v, want ErrNotFound", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, "phone")); len(entries) != 0 {
+		t.Errorf("phone dir not empty: %v", entries)
+	}
+}
+
 func TestPhoneShotsNewestFirst(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTemp(t)
@@ -345,8 +394,16 @@ func TestOpenRemovesOrphanPhoneFiles(t *testing.T) {
 
 	phone := filepath.Join(dir, "phone")
 	orphan := "0b7f3c1e-2d4a-4e5f-9a8b-7c6d5e4f3a2b"
-	others := []string{"notes.txt", "0B7F3C1E-2D4A-4E5F-9A8B-7C6D5E4F3A2C", "{0b7f3c1e-2d4a-4e5f-9a8b-7c6d5e4f3a2d}"}
-	for _, name := range append([]string{orphan}, others...) {
+	orphans := []string{
+		orphan, orphan + ".thumb.jpg", "2b7f3c1e-2d4a-4e5f-9a8b-7c6d5e4f3a2b.thumb.jpg",
+		kept.ID + ".thumb.jpg.tmp123", // unfinished thumbnail
+	}
+	others := []string{
+		"notes.txt", "0B7F3C1E-2D4A-4E5F-9A8B-7C6D5E4F3A2C", "{0b7f3c1e-2d4a-4e5f-9a8b-7c6d5e4f3a2d}",
+		kept.ID + ".thumb.jpg", kept.ID + ".thumb.png", kept.ID + ".thumb.jpgx", "x.thumb.jpg",
+		"0B7F3C1E-2D4A-4E5F-9A8B-7C6D5E4F3A2C.thumb.jpg", "x.thumb.jpg.tmp1",
+	}
+	for _, name := range append(orphans, others...) {
 		if err := os.WriteFile(filepath.Join(phone, name), []byte("x"), 0o640); err != nil {
 			t.Fatal(err)
 		}
@@ -361,8 +418,10 @@ func TestOpenRemovesOrphanPhoneFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if _, err := os.Stat(filepath.Join(phone, orphan)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("orphan still there (%v)", err)
+	for _, name := range orphans {
+		if _, err := os.Stat(filepath.Join(phone, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("orphan %s still there (%v)", name, err)
+		}
 	}
 	for _, name := range append(others, kept.ID, subdir) {
 		if _, err := os.Stat(filepath.Join(phone, name)); err != nil {

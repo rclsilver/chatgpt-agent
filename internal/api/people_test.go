@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +72,8 @@ type env struct {
 	st     *store.Store
 	immich *fakeImmich
 	hub    *events.Hub
+	// phoneDir is the store's phone photo directory.
+	phoneDir string
 }
 
 func newEnv(t *testing.T, h http.HandlerFunc) *env {
@@ -96,7 +99,8 @@ func newEnvCfg(t *testing.T, h http.HandlerFunc, cfg config.Config) *env {
 	}))
 	t.Cleanup(f.srv.Close)
 
-	st, err := store.Open(t.TempDir())
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +114,7 @@ func newEnvCfg(t *testing.T, h http.HandlerFunc, cfg config.Config) *env {
 		Events: hub,
 		Cfg:    cfg,
 	})
-	return &env{h: handler, st: st, immich: f, hub: hub}
+	return &env{h: handler, st: st, immich: f, hub: hub, phoneDir: filepath.Join(dataDir, "phone")}
 }
 
 func (e *env) do(method, path, body string) *httptest.ResponseRecorder {
@@ -561,6 +565,7 @@ func TestRoutesRequireAuth(t *testing.T) {
 		"DELETE /api/cart/1",
 		"GET /api/phone",
 		"GET /api/phone/" + assetA + "/file",
+		"GET /api/phone/" + assetA + "/thumbnail",
 		"DELETE /api/phone/" + assetA,
 		"GET /api/events",
 		"GET /api/unknown",

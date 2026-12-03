@@ -33,11 +33,15 @@ type Cart struct {
 type PhoneShot struct {
 	ID        string    `json:"id"`
 	CreatedAt time.Time `json:"createdAt"`
+	ThumbURL  string    `json:"thumbUrl"`
 	FileURL   string    `json:"fileUrl"`
 }
 
 // PhoneFileURL is the API path serving a phone photo.
 func PhoneFileURL(id string) string { return "/api/phone/" + id + "/file" }
+
+// PhoneThumbURL is the API path serving a phone photo's JPEG thumbnail.
+func PhoneThumbURL(id string) string { return "/api/phone/" + id + "/thumbnail" }
 
 // CartView reads the cart from st; max is the configured cart size.
 func CartView(ctx context.Context, st *store.Store, max int) (Cart, error) {
@@ -50,7 +54,7 @@ func CartView(ctx context.Context, st *store.Store, max int) (Cart, error) {
 		v := CartItem{ID: it.ID, Kind: it.Kind, Ref: it.Ref}
 		switch it.Kind {
 		case "phone":
-			v.ThumbURL, v.FileURL = PhoneFileURL(it.Ref), PhoneFileURL(it.Ref)
+			v.ThumbURL, v.FileURL = PhoneThumbURL(it.Ref), PhoneFileURL(it.Ref)
 		default:
 			v.ThumbURL = "/api/assets/" + it.Ref + "/thumbnail"
 			v.FileURL = "/api/assets/" + it.Ref + "/file"
@@ -68,7 +72,7 @@ func PhoneView(ctx context.Context, st *store.Store) ([]PhoneShot, error) {
 	}
 	out := make([]PhoneShot, len(shots))
 	for i, s := range shots {
-		out[i] = PhoneShot{ID: s.ID, CreatedAt: s.CreatedAt, FileURL: PhoneFileURL(s.ID)}
+		out[i] = PhoneShot{ID: s.ID, CreatedAt: s.CreatedAt, ThumbURL: PhoneThumbURL(s.ID), FileURL: PhoneFileURL(s.ID)}
 	}
 	return out, nil
 }

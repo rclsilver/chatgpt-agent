@@ -16,6 +16,7 @@ import (
 	"github.com/rclsilver/chatgpt-agent/internal/events"
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
 	"github.com/rclsilver/chatgpt-agent/internal/store"
+	"github.com/rclsilver/chatgpt-agent/internal/thumb"
 	"github.com/rclsilver/chatgpt-agent/internal/upload"
 )
 
@@ -48,7 +49,13 @@ type Deps struct {
 
 type server struct {
 	Deps
+	// thumbSlots bounds the phone thumbnails made at once: decoding a large
+	// photo takes up to 200 MB.
+	thumbSlots chan struct{}
 }
+
+// maxThumbJobs is the number of phone thumbnails made concurrently.
+const maxThumbJobs = 2
 
 // New returns the /api/ handler. It panics if deps.Auth is nil, so that the
 // API can never be served without authentication by mistake.
@@ -59,7 +66,7 @@ func New(deps Deps) http.Handler {
 	if deps.Events == nil {
 		panic("api: Deps.Events is required")
 	}
-	s := &server{deps}
+	s := &server{Deps: deps, thumbSlots: make(chan struct{}, maxThumbJobs)}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/immich/people", s.immichPeople)
@@ -81,6 +88,7 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("DELETE /api/cart/{id}", s.removeFromCart)
 	mux.HandleFunc("GET /api/phone", s.listPhone)
 	mux.HandleFunc("GET /api/phone/{id}/file", s.phoneFile)
+	mux.HandleFunc("GET /api/phone/{id}/thumbnail", s.phoneThumbnail)
 	mux.HandleFunc("DELETE /api/phone/{id}", s.deletePhone)
 	mux.Handle("GET /api/events", deps.Events)
 	if deps.Tokens != nil {
@@ -126,6 +134,8 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		status, code = http.StatusBadRequest, "invalid_id"
 	case errors.Is(err, store.ErrCartFull):
 		status, code = http.StatusConflict, "cart_full"
+	case errors.Is(err, thumb.ErrInvalidImage):
+		status, code = http.StatusUnprocessableEntity, "invalid_image"
 	case errors.Is(err, store.ErrInvalidKind):
 		status, code = http.StatusBadRequest, "invalid_kind"
 	default:

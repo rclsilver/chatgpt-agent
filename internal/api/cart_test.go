@@ -147,7 +147,7 @@ func TestCartViewJSON(t *testing.T) {
 		{"id": first["id"], "kind": "immich", "ref": assetA,
 			"thumbUrl": "/api/assets/" + assetA + "/thumbnail", "fileUrl": "/api/assets/" + assetA + "/file"},
 		{"id": second["id"], "kind": "phone", "ref": phoneID,
-			"thumbUrl": "/api/phone/" + phoneID + "/file", "fileUrl": "/api/phone/" + phoneID + "/file"},
+			"thumbUrl": "/api/phone/" + phoneID + "/thumbnail", "fileUrl": "/api/phone/" + phoneID + "/file"},
 	}
 	for i, it := range []map[string]any{first, second} {
 		if len(it) != len(want[i]) {
@@ -254,7 +254,7 @@ func TestPhoneList(t *testing.T) {
 		t.Fatalf("list = %s (newest first)", w.Body)
 	}
 	for _, it := range list {
-		if len(it) != 3 || it["fileUrl"] != "/api/phone/"+it["id"].(string)+"/file" {
+		if len(it) != 4 || it["fileUrl"] != "/api/phone/"+it["id"].(string)+"/file" || it["thumbUrl"] != "/api/phone/"+it["id"].(string)+"/thumbnail" {
 			t.Errorf("item = %v", it)
 		}
 		if _, err := time.Parse(time.RFC3339Nano, it["createdAt"].(string)); err != nil {
