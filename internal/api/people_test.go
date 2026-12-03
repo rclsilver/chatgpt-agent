@@ -151,6 +151,7 @@ type fakeAsset struct {
 	id, mime, name string
 	size           int64 // 0 = no exifInfo
 	hasFullsize    bool
+	fullsize404    bool // Immich answers 404 instead of redirecting
 }
 
 func (a fakeAsset) handler(t *testing.T) http.HandlerFunc {
@@ -171,6 +172,10 @@ func (a fakeAsset) handler(t *testing.T) http.HandlerFunc {
 			w.Header().Set("X-Immich-Internal", "1")
 			_, _ = io.WriteString(w, "ORIGINAL")
 		case r.URL.Path == base+"/thumbnail" && r.URL.Query().Get("size") == "fullsize":
+			if a.fullsize404 {
+				http.NotFound(w, r)
+				return
+			}
 			if !a.hasFullsize {
 				// Immich v3.4.2: no fullsize file → redirect to another rendition.
 				http.Redirect(w, r, base+"/thumbnail?size=preview", http.StatusFound)
@@ -294,6 +299,22 @@ func TestAssetFileNoFullsize(t *testing.T) {
 	}
 	if e.immich.requested("size=preview") || e.immich.requested("/original") {
 		t.Errorf("requests = %v, never preview nor original", e.immich.requests())
+	}
+}
+
+func TestAssetFileFullsize404(t *testing.T) {
+	a := fakeAsset{id: assetA, mime: "image/heic", name: "IMG_3.HEIC", size: 2 * mib, fullsize404: true}
+	e := newEnv(t, a.handler(t))
+	body := wantError(t, e.do("GET", "/api/assets/"+assetA+"/file", ""), http.StatusUnprocessableEntity, "no_fullsize")
+	if body["reason"] != "unsupported_format" {
+		t.Errorf("reason = %q, want unsupported_format", body["reason"])
+	}
+
+	big := fakeAsset{id: assetA, mime: "image/jpeg", name: "IMG_4.jpg", size: 25 * mib, fullsize404: true}
+	e = newEnv(t, big.handler(t))
+	body = wantError(t, e.do("GET", "/api/assets/"+assetA+"/file", ""), http.StatusUnprocessableEntity, "no_fullsize")
+	if body["reason"] != "too_large" {
+		t.Errorf("reason = %q, want too_large", body["reason"])
 	}
 }
 
@@ -475,6 +496,14 @@ func TestPeopleCRUD(t *testing.T) {
 	wantError(t, e.do("POST", "/api/people", `{"immichId":"../x","name":"A"}`), http.StatusBadRequest, "invalid_id")
 	wantError(t, e.do("POST", "/api/people", fmt.Sprintf(`{"immichId":%q,"name":"  "}`, assetA)), http.StatusBadRequest, "invalid_body")
 	wantError(t, e.do("POST", "/api/people", `{`), http.StatusBadRequest, "invalid_body")
+	long := strings.Repeat("é", 201)
+	wantError(t, e.do("POST", "/api/people", fmt.Sprintf(`{"immichId":%q,"name":%q}`, assetA, long)), http.StatusBadRequest, "invalid_body")
+	if w := e.do("POST", "/api/people", fmt.Sprintf(`{"immichId":%q,"name":%q}`, assetB, long[:400])); w.Code != http.StatusCreated {
+		t.Fatalf("200-rune name: %d %s", w.Code, w.Body)
+	}
+	if w := e.do("DELETE", "/api/people/"+assetB, ""); w.Code != http.StatusNoContent {
+		t.Fatalf("DELETE: %d", w.Code)
+	}
 
 	for i := 0; i < 2; i++ { // idempotent
 		if w := e.do("DELETE", "/api/people/"+personA, ""); w.Code != http.StatusNoContent {

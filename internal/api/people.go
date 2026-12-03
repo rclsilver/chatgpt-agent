@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
 	"github.com/rclsilver/chatgpt-agent/internal/store"
@@ -75,7 +76,8 @@ func (s *server) thumbnail(w http.ResponseWriter, r *http.Request, pathFor func(
 // rendition: the original when it is a web format of at most MaxSendBytes,
 // else Immich's fullsize JPEG. Immich only has a fullsize file for non-web
 // formats (HEIC, RAW…) when enabled, and redirects otherwise: that becomes
-// 422 {"error":"no_fullsize","reason":"too_large"|"unsupported_format"}.
+// 422 {"error":"no_fullsize","reason":"too_large"|"unsupported_format"};
+// so does a 404 on the fullsize request.
 //
 // A FileSize of 0 means Immich has no size in EXIF; the original is requested
 // then, and if Immich's Content-Length exceeds MaxSendBytes it is dropped in
@@ -110,7 +112,9 @@ func (s *server) assetFile(w http.ResponseWriter, r *http.Request) {
 		source = "fullsize"
 		resp, err = s.Immich.Stream(r.Context(), mustPath(immich.AssetFullsizePath(id)))
 	}
-	if errors.Is(err, immich.ErrNoRendition) && !useOriginal {
+	// The asset exists (GetAsset succeeded): a missing fullsize file, as a
+	// redirect (ErrNoRendition) or a 404, is "no fullsize", never "not found".
+	if errors.Is(err, immich.ErrNotFound) && !useOriginal {
 		reason := "unsupported_format"
 		if web {
 			reason = "too_large"
@@ -165,6 +169,9 @@ func contentDisposition(original string, fullsize bool) string {
 	return "attachment"
 }
 
+// maxPersonName is the longest display name accepted, in runes.
+const maxPersonName = 200
+
 type personJSON struct {
 	ImmichID string `json:"immichId"`
 	Name     string `json:"name"`
@@ -194,7 +201,7 @@ func (s *server) addPerson(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	if in.Name == "" {
+	if in.Name == "" || utf8.RuneCountInString(in.Name) > maxPersonName {
 		writeJSONError(w, http.StatusBadRequest, "invalid_body", nil)
 		return
 	}
