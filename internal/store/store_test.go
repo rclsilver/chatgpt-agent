@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"os"
@@ -136,8 +137,8 @@ func TestCartLimit(t *testing.T) {
 	if err := s.RemoveFromCart(ctx, first.ID); !errors.Is(err, ErrNotFound) {
 		t.Errorf("RemoveFromCart missing = %v, want ErrNotFound", err)
 	}
-	if _, err := s.AddToCart(ctx, "video", "x", 2); err == nil {
-		t.Errorf("AddToCart with unknown kind succeeded")
+	if _, err := s.AddToCart(ctx, "video", "x", 2); !errors.Is(err, ErrInvalidKind) {
+		t.Errorf("AddToCart with unknown kind = %v, want ErrInvalidKind", err)
 	}
 	if _, err := s.AddToCart(ctx, "phone", "no-such-shot", 2); !errors.Is(err, ErrNotFound) {
 		t.Errorf("AddToCart unknown phone shot = %v, want ErrNotFound", err)
@@ -279,5 +280,50 @@ func TestCartLimitConcurrent(t *testing.T) {
 	items, _ := s.ListCart(ctx)
 	if len(items) != max {
 		t.Fatalf("cart holds %d items, want %d", len(items), max)
+	}
+}
+
+// Several processes opening an unmigrated database at once must not both run
+// the same migration ("table people already exists"). The empty database is
+// created in WAL mode beforehand: this test is about the migration race, not
+// about SQLite's rollback→WAL conversion of a brand-new file.
+func TestOpenConcurrentMigrations(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		dir := t.TempDir()
+		db, err := sql.Open("sqlite", filepath.Join(dir, "chatgpt-agent.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		const n = 4
+		type result struct {
+			s   *Store
+			err error
+		}
+		results := make(chan result, n)
+		for i := 0; i < n; i++ {
+			go func() {
+				s, err := Open(dir)
+				results <- result{s, err}
+			}()
+		}
+		for i := 0; i < n; i++ {
+			r := <-results
+			if r.err != nil {
+				t.Errorf("round %d: concurrent Open: %v", round, r.err)
+				continue
+			}
+			var v int
+			if err := r.s.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v != len(migrations) {
+				t.Errorf("user_version = %d (%v), want %d", v, err, len(migrations))
+			}
+			r.s.Close()
+		}
+		if t.Failed() {
+			return
+		}
 	}
 }

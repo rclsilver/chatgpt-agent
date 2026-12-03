@@ -24,11 +24,20 @@ var (
 	// ErrUpstream wraps any transport error, unexpected status (5xx, 401, 403…)
 	// or unreadable answer from Immich.
 	ErrUpstream = errors.New("immich unavailable")
-	// ErrNotFound is returned when Immich answers 404, or when a requested
-	// rendition does not exist (Immich redirects to another one instead).
+	// ErrNotFound is returned when Immich answers 404.
 	ErrNotFound = errors.New("immich: not found")
+	// ErrNoRendition is returned by Stream when Immich answers a redirect
+	// instead of the requested rendition. Immich v3.4.2 does this for
+	// ?size=fullsize whenever no fullsize file exists (it only exists for
+	// non-web formats such as HEIC/RAW, and only when enabled in the server
+	// settings). It wraps ErrNotFound: errors.Is(err, ErrNotFound) is true.
+	ErrNoRendition = fmt.Errorf("immich: rendition unavailable: %w", ErrNotFound)
 	// ErrInvalidID is returned, before any request, when an id is not a UUID.
 	ErrInvalidID = errors.New("immich: invalid id")
+	// ErrInvalidPath is returned by Stream, before any request, when path is
+	// not an absolute Immich API path ("/api/…", no ".." segment). It guards
+	// against the API key being sent to another host or endpoint.
+	ErrInvalidPath = errors.New("immich: invalid path")
 )
 
 const (
@@ -210,7 +219,7 @@ func AssetOriginalPath(id string) (string, error) {
 
 // AssetFullsizePath is the path of an asset's full-resolution JPEG rendition.
 // Immich answers a redirect (not the image) when the original is web-supported
-// or when no fullsize rendition exists; Stream reports that as ErrNotFound.
+// or when no fullsize rendition exists; Stream reports that as ErrNoRendition.
 func AssetFullsizePath(id string) (string, error) {
 	if err := checkID(id); err != nil {
 		return "", err
@@ -219,9 +228,14 @@ func AssetFullsizePath(id string) (string, error) {
 }
 
 // Stream GETs path (from one of the *Path helpers) for binary passthrough.
-// The caller must close the response body. It returns ErrNotFound on 404 or
-// on any redirect, ErrUpstream on other non-2xx answers or transport errors.
+// The caller must close the response body. It returns ErrInvalidPath (no
+// request made) unless path starts with "/api/" and has no ".." segment,
+// ErrNoRendition on any redirect, ErrNotFound on 404, and ErrUpstream on other
+// non-2xx answers or transport errors.
 func (c *Client) Stream(ctx context.Context, path string) (*http.Response, error) {
+	if !validAPIPath(path) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidPath, path)
+	}
 	resp, err := c.do(ctx, http.MethodGet, path, nil, "")
 	if err != nil {
 		return nil, err
@@ -229,13 +243,26 @@ func (c *Client) Stream(ctx context.Context, path string) (*http.Response, error
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		loc := resp.Header.Get("Location")
 		drain(resp)
-		return nil, fmt.Errorf("%w: %s redirects to %q (rendition unavailable)", ErrNotFound, path, loc)
+		return nil, fmt.Errorf("%w: %s redirects to %q", ErrNoRendition, path, loc)
 	}
 	if err := statusErr(resp, path); err != nil {
 		drain(resp)
 		return nil, err
 	}
 	return resp, nil
+}
+
+func validAPIPath(path string) bool {
+	if !strings.HasPrefix(path, "/api/") {
+		return false
+	}
+	p, _, _ := strings.Cut(path, "?")
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." || seg == "." {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, in, out any) error {

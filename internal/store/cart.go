@@ -18,10 +18,11 @@ type CartItem struct {
 
 // AddToCart adds (kind, ref) to the cart. If it is already there, the existing
 // item is returned. ErrCartFull is returned when the cart holds max items;
-// ErrNotFound when kind is "phone" and the shot does not exist.
+// ErrNotFound when kind is "phone" and the shot does not exist; ErrInvalidKind
+// when kind is neither "immich" nor "phone".
 func (s *Store) AddToCart(ctx context.Context, kind, ref string, max int) (CartItem, error) {
 	if kind != "immich" && kind != "phone" {
-		return CartItem{}, fmt.Errorf("invalid cart kind %q", kind)
+		return CartItem{}, fmt.Errorf("%w %q", ErrInvalidKind, kind)
 	}
 	var item CartItem
 	err := s.tx(ctx, func(tx *sql.Tx) error {

@@ -19,6 +19,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrCartFull is returned when adding to a cart that already holds max items.
 	ErrCartFull = errors.New("cart full")
+	// ErrInvalidKind is returned by AddToCart for a kind other than "immich" or "phone".
+	ErrInvalidKind = errors.New("invalid cart kind")
 )
 
 // migrations are applied in order; PRAGMA user_version records how many ran.
@@ -90,34 +92,46 @@ func Open(dataDir string) (*Store, error) {
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// migrate applies pending migrations one transaction at a time. user_version
+// is read inside each (write-locked, _txlock=immediate) transaction, so two
+// processes opening the same database at once never apply a migration twice.
 func (s *Store) migrate(ctx context.Context) error {
-	var version int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return fmt.Errorf("read schema version: %w", err)
-	}
-	if version > len(migrations) {
-		return fmt.Errorf("database schema version %d is newer than this binary (%d)", version, len(migrations))
-	}
-	for i := version; i < len(migrations); i++ {
+	for {
+		done := false
 		err := s.tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
-				return err
+			var version int
+			if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+				return fmt.Errorf("read schema version: %w", err)
 			}
-			_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", i+1))
-			return err
+			switch {
+			case version > len(migrations):
+				return fmt.Errorf("database schema version %d is newer than this binary (%d)", version, len(migrations))
+			case version == len(migrations):
+				done = true
+				return nil
+			}
+			if _, err := tx.ExecContext(ctx, migrations[version]); err != nil {
+				return fmt.Errorf("migration %d: %w", version+1, err)
+			}
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", version+1)); err != nil {
+				return fmt.Errorf("migration %d: %w", version+1, err)
+			}
+			return nil
 		})
 		if err != nil {
-			return fmt.Errorf("migration %d: %w", i+1, err)
+			return err
+		}
+		if done {
+			return nil
 		}
 	}
-	return nil
 }
 
 // tx runs fn in a transaction, committing when it returns nil.
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("begin: %w", err)
 	}
 	if err := fn(tx); err != nil {
 		tx.Rollback()

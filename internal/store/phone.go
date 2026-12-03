@@ -33,6 +33,11 @@ func (s *Store) AddPhoneShot(ctx context.Context, filename, mime string, r io.Re
 		return PhoneShot{}, fmt.Errorf("create phone file: %w", err)
 	}
 	shot.Size, err = io.Copy(f, r)
+	if err == nil {
+		// Flush to disk before the row exists: after a crash a row must never
+		// point at bytes that were still in the page cache.
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

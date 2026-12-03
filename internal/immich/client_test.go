@@ -213,13 +213,15 @@ func TestStream(t *testing.T) {
 	}
 
 	p, _ = AssetFullsizePath(otherAsset)
-	if _, err := c.Stream(ctx, p); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Stream fullsize redirect = %v, want ErrNotFound", err)
+	_, err = c.Stream(ctx, p)
+	if !errors.Is(err, ErrNoRendition) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Stream fullsize redirect = %v, want ErrNoRendition wrapping ErrNotFound", err)
 	}
 
 	p, _ = AssetOriginalPath(otherAsset)
-	if _, err := c.Stream(ctx, p); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Stream 404 = %v, want ErrNotFound", err)
+	_, err = c.Stream(ctx, p)
+	if !errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoRendition) {
+		t.Fatalf("Stream 404 = %v, want ErrNotFound only", err)
 	}
 }
 
@@ -263,5 +265,29 @@ func TestUpstreamBadJSON(t *testing.T) {
 	})
 	if _, _, err := c.ListPeople(context.Background(), 1); !errors.Is(err, ErrUpstream) {
 		t.Fatalf("ListPeople = %v, want ErrUpstream", err)
+	}
+}
+
+func TestStreamRejectsForeignPaths(t *testing.T) {
+	var hits atomic.Int32
+	c, _ := newFake(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "x")
+	})
+	for _, p := range []string{
+		"",
+		"api/assets/" + assetID + "/original",
+		"/healthz",
+		"//evil.example/api/x",
+		"@evil.example/api/x",
+		"/api/../admin",
+		"/api/assets/../../x",
+	} {
+		if _, err := c.Stream(context.Background(), p); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("Stream(%q) = %v, want ErrInvalidPath", p, err)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("fake received %d requests, want 0", n)
 	}
 }
