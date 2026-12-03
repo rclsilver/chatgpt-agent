@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <title>chatgpt-agent</title>
+    <link rel="stylesheet" href="sidebar.css" />
+  </head>
+  <body>
+    <div id="banner" class="banner" role="alert" hidden>
+      <span id="banner-text"></span>
+      <button id="banner-signin" type="button" hidden>Reconnecte-toi</button>
+      <button id="banner-close" type="button" class="icon" title="Fermer">×</button>
+    </div>
+
+    <section id="signed-out" class="signed-out" hidden>
+      <p>Connecte-toi avec ton compte pour accéder à tes photos.</p>
+      <button id="signin" type="button" class="primary">Se connecter</button>
+    </section>
+
+    <main id="app" hidden>
+      <section id="people-section">
+        <div class="section-head">
+          <h2>Personnes</h2>
+          <button id="add-person" type="button">+ Ajouter</button>
+        </div>
+        <ul id="people" class="people"></ul>
+        <p id="people-empty" class="hint" hidden>Aucune personne. Clique sur « + Ajouter ».</p>
+      </section>
+
+      <section id="picker" hidden>
+        <div class="section-head">
+          <h2>Ajouter une personne</h2>
+          <button id="picker-close" type="button">Fermer</button>
+        </div>
+        <ul id="picker-list" class="picker"></ul>
+        <p id="picker-status" class="hint"></p>
+        <button id="picker-more" type="button" hidden>Plus de personnes</button>
+      </section>
+
+      <section id="person" hidden>
+        <div class="section-head">
+          <h2 id="person-name"></h2>
+          <button id="person-remove" type="button">Retirer</button>
+        </div>
+        <h3>★ Mises de côté (<span id="saved-count">0</span>)</h3>
+        <div id="saved" class="strip"></div>
+        <p id="saved-empty" class="hint" hidden>Clique sur une photo pour la mettre de côté.</p>
+        <h3>Photos</h3>
+        <div id="grid" class="grid"></div>
+        <div id="grid-sentinel"></div>
+        <p id="grid-status" class="hint"></p>
+      </section>
+
+      <footer class="footer">
+        <button id="signout" type="button" class="link">Se déconnecter</button>
+      </footer>
+    </main>
+
+    <div id="toast" class="toast" hidden></div>
+    <script type="module" src="sidebar.js"></script>
+  </body>
+</html>

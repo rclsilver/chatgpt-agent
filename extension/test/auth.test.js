@@ -1,0 +1,213 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  challengeFor,
+  createPkce,
+  authorizeUrl,
+  parseRedirect,
+  discover,
+  createSession,
+  SignedOutError,
+} from "../lib/auth.js";
+
+test("challenge is the base64url SHA-256 of the verifier (RFC 7636 vector)", async () => {
+  assert.equal(
+    await challengeFor("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+    "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+  );
+});
+
+test("createPkce returns a 43-char base64url verifier and its challenge", async () => {
+  const { verifier, challenge } = await createPkce();
+  assert.match(verifier, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(challenge, await challengeFor(verifier));
+  const other = await createPkce();
+  assert.notEqual(other.verifier, verifier);
+});
+
+test("authorizeUrl builds a code + S256 request", () => {
+  const u = new URL(
+    authorizeUrl({
+      endpoint: "https://sso.example/auth/realms/r/protocol/openid-connect/auth",
+      clientId: "chatgpt-agent",
+      redirectUri: "https://abc.extensions.allizom.org/",
+      challenge: "CH",
+      state: "ST",
+    }),
+  );
+  assert.equal(u.origin + u.pathname, "https://sso.example/auth/realms/r/protocol/openid-connect/auth");
+  const p = u.searchParams;
+  assert.equal(p.get("response_type"), "code");
+  assert.equal(p.get("client_id"), "chatgpt-agent");
+  assert.equal(p.get("redirect_uri"), "https://abc.extensions.allizom.org/");
+  assert.equal(p.get("scope"), "openid");
+  assert.equal(p.get("code_challenge"), "CH");
+  assert.equal(p.get("code_challenge_method"), "S256");
+  assert.equal(p.get("state"), "ST");
+});
+
+test("parseRedirect returns the code when the state matches", () => {
+  assert.equal(parseRedirect("https://x.extensions.allizom.org/?state=ST&code=C1&iss=foo", "ST"), "C1");
+});
+
+test("parseRedirect throws on state mismatch", () => {
+  assert.throws(() => parseRedirect("https://x/?state=OTHER&code=C1", "ST"), /state/);
+});
+
+test("parseRedirect throws on error param", () => {
+  assert.throws(() => parseRedirect("https://x/?state=ST&error=access_denied", "ST"), /access_denied/);
+});
+
+test("parseRedirect throws without code", () => {
+  assert.throws(() => parseRedirect("https://x/?state=ST", "ST"), /code/);
+});
+
+function jsonResponse(status, body) {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+test("discover fetches the configuration and checks the issuer", async () => {
+  const issuer = "https://sso.example/auth/realms/r";
+  const calls = [];
+  const fetch = async (url) => {
+    calls.push(url);
+    return jsonResponse(200, { issuer, authorization_endpoint: "A", token_endpoint: "T" });
+  };
+  const conf = await discover(issuer, fetch);
+  assert.equal(calls[0], issuer + "/.well-known/openid-configuration");
+  assert.equal(conf.token_endpoint, "T");
+
+  const bad = async () => jsonResponse(200, { issuer: "https://evil", authorization_endpoint: "A", token_endpoint: "T" });
+  await assert.rejects(discover(issuer, bad), /issuer/);
+});
+
+function memoryStorage(initial = {}) {
+  const data = { ...initial };
+  return {
+    data,
+    async get(key) {
+      return key in data ? { [key]: data[key] } : {};
+    },
+    async set(obj) {
+      Object.assign(data, obj);
+    },
+    async remove(key) {
+      delete data[key];
+    },
+  };
+}
+
+const ISSUER = "https://sso.example/auth/realms/r";
+
+function sessionWith({ tokens, fetch, now = () => 1_000_000, launch } = {}) {
+  const storage = memoryStorage(tokens ? { tokens } : {});
+  const session = createSession({
+    issuer: ISSUER,
+    clientId: "chatgpt-agent",
+    redirectUri: "https://abc.extensions.allizom.org/",
+    storage,
+    fetch,
+    now,
+    launchWebAuthFlow: launch,
+  });
+  return { session, storage };
+}
+
+test("getToken returns the stored token while more than 60 s are left", async () => {
+  const fetch = async () => assert.fail("no network expected");
+  const { session } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 1_000_000 + 61_000, tokenEndpoint: "T" },
+    fetch,
+  });
+  assert.equal(await session.getToken(), "A");
+});
+
+test("getToken without tokens throws SignedOutError", async () => {
+  const { session } = sessionWith({ fetch: async () => assert.fail() });
+  await assert.rejects(session.getToken(), SignedOutError);
+});
+
+test("getToken refreshes when less than 60 s are left, once for concurrent callers", async () => {
+  let calls = 0;
+  let body;
+  const fetch = async (url, init) => {
+    calls++;
+    assert.equal(url, "T");
+    body = new URLSearchParams(init.body);
+    await new Promise((r) => setTimeout(r, 10));
+    return jsonResponse(200, { access_token: "A2", refresh_token: "R2", expires_in: 300 });
+  };
+  const { session, storage } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 1_000_000 + 59_000, tokenEndpoint: "T" },
+    fetch,
+  });
+  const [a, b] = await Promise.all([session.getToken(), session.getToken()]);
+  assert.equal(a, "A2");
+  assert.equal(b, "A2");
+  assert.equal(calls, 1);
+  assert.equal(body.get("grant_type"), "refresh_token");
+  assert.equal(body.get("refresh_token"), "R");
+  assert.equal(body.get("client_id"), "chatgpt-agent");
+  assert.equal(storage.data.tokens.refreshToken, "R2");
+  assert.equal(storage.data.tokens.expiresAt, 1_000_000 + 300_000);
+});
+
+test("a rejected refresh signs out", async () => {
+  const fetch = async () => jsonResponse(400, { error: "invalid_grant" });
+  const { session, storage } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 0, tokenEndpoint: "T" },
+    fetch,
+  });
+  await assert.rejects(session.getToken(), SignedOutError);
+  assert.equal(storage.data.tokens, undefined);
+  assert.equal(await session.isSignedIn(), false);
+});
+
+test("a network error during refresh keeps the tokens", async () => {
+  const fetch = async () => {
+    throw new TypeError("NetworkError");
+  };
+  const { session, storage } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 0, tokenEndpoint: "T" },
+    fetch,
+  });
+  await assert.rejects(session.getToken(), (err) => !(err instanceof SignedOutError));
+  assert.equal(storage.data.tokens.refreshToken, "R");
+});
+
+test("signIn runs the PKCE flow and stores the tokens", async () => {
+  let tokenBody;
+  const fetch = async (url, init) => {
+    if (url.endsWith("/.well-known/openid-configuration")) {
+      return jsonResponse(200, { issuer: ISSUER, authorization_endpoint: "https://sso.example/auth", token_endpoint: "https://sso.example/token" });
+    }
+    assert.equal(url, "https://sso.example/token");
+    tokenBody = new URLSearchParams(init.body);
+    return jsonResponse(200, { access_token: "A", refresh_token: "R", expires_in: 300 });
+  };
+  let challenge;
+  const launch = async ({ url, interactive }) => {
+    assert.equal(interactive, true);
+    const p = new URL(url).searchParams;
+    challenge = p.get("code_challenge");
+    return `https://abc.extensions.allizom.org/?state=${p.get("state")}&code=CODE`;
+  };
+  const { session, storage } = sessionWith({ fetch, launch });
+  await session.signIn();
+  assert.equal(tokenBody.get("grant_type"), "authorization_code");
+  assert.equal(tokenBody.get("code"), "CODE");
+  assert.equal(tokenBody.get("redirect_uri"), "https://abc.extensions.allizom.org/");
+  assert.equal(await challengeFor(tokenBody.get("code_verifier")), challenge);
+  assert.equal(storage.data.tokens.accessToken, "A");
+  assert.equal(storage.data.tokens.tokenEndpoint, "https://sso.example/token");
+  assert.equal(await session.getToken(), "A");
+});
+
+test("signOut forgets the tokens", async () => {
+  const { session, storage } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 9e15, tokenEndpoint: "T" },
+    fetch: async () => assert.fail(),
+  });
+  await session.signOut();
+  assert.equal(storage.data.tokens, undefined);
+});
