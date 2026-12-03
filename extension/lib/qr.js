@@ -15,6 +15,15 @@ export function formatCountdown(ms) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+/**
+ * "10 min": how long a link just issued stays valid (UPLOAD_TTL on the
+ * service, 10 min by default), from its remaining time rounded to the minute.
+ */
+export function formatValidity(ms) {
+  const min = Number.isFinite(ms) ? Math.max(1, Math.round(ms / 60000)) : 1;
+  return `${min} min`;
+}
+
 /** data: URL for the base64 PNG of POST /api/upload-tokens; throws if not base64. */
 export function qrDataUrl(qrPng) {
   if (typeof qrPng !== "string" || qrPng.length === 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(qrPng)) {

@@ -161,7 +161,8 @@ export function createApi({ baseUrl, getToken, fetch }) {
    * Reads /api/events until signal aborts, reconnecting EVENTS_RETRY_MS after
    * each end or error. onEvent(kind, data) gets parsed JSON; opts.onOpen() is
    * called on every (re)connection — the service then sends the current
-   * "cart" and "phone" views first; opts.onError(err) on failures.
+   * "cart" and "phone" views first; opts.onError(err) on failures. When
+   * onError returns a promise (a token refresh), the next attempt waits for it.
    */
   async function events(onEvent, signal, { onOpen, onError, sleep = defaultSleep } = {}) {
     while (!signal?.aborted) {
@@ -193,7 +194,11 @@ export function createApi({ baseUrl, getToken, fetch }) {
         }
       } catch (err) {
         if (signal?.aborted) break;
-        onError?.(err);
+        try {
+          await onError?.(err);
+        } catch (e) {
+          console.warn("chatgpt-agent: events onError", e);
+        }
       }
       if (signal?.aborted) break;
       await sleep(EVENTS_RETRY_MS, signal);

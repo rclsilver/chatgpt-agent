@@ -5,8 +5,17 @@
 // ({type:"state"} broadcasts, {type:"getState"} on start).
 
 import { errorMessage } from "../lib/api.js";
-import { cartFullMessage, cartLabel, cartRefs, isCartView, isPhoneList, phoneNewestFirst } from "../lib/state.js";
-import { formatCountdown, qrDataUrl, remainingMs } from "../lib/qr.js";
+import {
+  cartFullMessage,
+  cartLabel,
+  cartRefs,
+  isCartView,
+  isPhoneList,
+  isStoppedState,
+  phoneNewestFirst,
+  phoneThumbUrl,
+} from "../lib/state.js";
+import { formatCountdown, formatValidity, qrDataUrl, remainingMs } from "../lib/qr.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -141,7 +150,7 @@ function pump() {
 const faces = new ThumbCache("personThumbnail");
 const pickerFaces = new ThumbCache("personThumbnail");
 const photos = new ThumbCache("assetThumbnail");
-// Cart thumbnails and phone photos, keyed by API path (thumbUrl / fileUrl).
+// Cart and phone photo thumbnails, keyed by API path (thumbUrl).
 const files = new ThumbCache("fileBlob");
 
 const caches = { face: faces, pickerFace: pickerFaces, photo: photos, file: files };
@@ -478,9 +487,22 @@ let openStep = null;
 let armedPhone = null;
 let armedPhoneTimer;
 
-/** Applies a {cart, phone} state from the background; null parts are unknown. */
-function applyState(s) {
+/** Shows or hides the "live updates interrupted" indicator. */
+function setLiveInterrupted(on) {
+  $("live-stale").hidden = !on;
+}
+
+/**
+ * Applies a {cart, phone} state from the background; null parts are unknown.
+ * A broadcast with both parts null means the event stream stopped (or was
+ * reset): what is shown may be stale until a state comes back.
+ */
+function applyState(s, { broadcast = false } = {}) {
   if (!signedIn || !s) return;
+  if (broadcast && isStoppedState(s)) {
+    setLiveInterrupted(true);
+    return;
+  }
   let changed = false;
   if (isCartView(s.cart)) {
     liveState.cart = s.cart;
@@ -490,7 +512,10 @@ function applyState(s) {
     liveState.phone = s.phone;
     changed = true;
   }
-  if (changed) renderLive();
+  if (changed) {
+    setLiveInterrupted(false);
+    renderLive();
+  }
 }
 
 async function refreshState() {
@@ -507,7 +532,7 @@ function renderLive() {
   // Keep only the object URLs still shown.
   const keep = new Set();
   for (const it of liveState.cart?.items || []) keep.add(it.thumbUrl);
-  for (const s of liveState.phone || []) keep.add(s.fileUrl);
+  for (const s of liveState.phone || []) keep.add(phoneThumbUrl(s));
   files.retain(keep);
 }
 
@@ -537,7 +562,7 @@ function phoneTile(shot, inCart) {
   const armed = armedPhone === shot.id;
   const when = new Date(shot.createdAt);
   const tile = el("div", { class: "tile", title: Number.isNaN(when.getTime()) ? "" : `Reçue le ${when.toLocaleString("fr-FR")}` }, [
-    thumbImg("file", shot.fileUrl, "", "Photo du téléphone"),
+    thumbImg("file", phoneThumbUrl(shot), "", "Photo du téléphone"),
     el("button", {
       type: "button",
       class: armed ? "del danger" : "del",
@@ -670,6 +695,7 @@ async function openQr() {
   $("qr-img").src = src;
   $("qr-url").value = res.url;
   qrExpiresAt = res.expiresAt;
+  $("qr-validity").textContent = formatValidity(remainingMs(res.expiresAt));
   $("qr-new").disabled = false;
   tickQr();
   if (gen === qrGen) qrTimer = setInterval(tickQr, 1000);
@@ -741,6 +767,7 @@ function showSignedOut() {
   disarmPhone();
   liveState.cart = null;
   liveState.phone = null;
+  setLiveInterrupted(false);
   renderLive();
   $("app").hidden = true;
   $("cartbar").hidden = true;
@@ -790,7 +817,7 @@ function fromExtensionPage(sender) {
 // Live cart/phone state and "Ouvrir dans ChatGPT" progress, broadcast by the background.
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!fromExtensionPage(sender)) return undefined;
-  if (msg?.type === "state") applyState(msg);
+  if (msg?.type === "state") applyState(msg, { broadcast: true });
   else if (msg?.type === "openProgress") applyOpenProgress(msg.step);
   return undefined;
 });

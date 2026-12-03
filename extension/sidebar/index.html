@@ -73,9 +73,13 @@
           <input id="qr-url" type="text" readonly aria-label="Lien de la page d'envoi" />
           <button id="qr-copy" type="button">Copier</button>
         </div>
-        <p class="hint">Expire dans <span id="qr-countdown">0:00</span> · 30 photos max (300 Mo) par QR.</p>
+        <p class="hint">
+          Lien valable <span id="qr-validity">10 min</span>, 30 photos max (300 Mo au total) par QR · expire dans
+          <span id="qr-countdown">0:00</span>
+        </p>
         <button id="qr-new" type="button">Nouveau QR</button>
       </div>
+      <p id="live-stale" class="hint live-stale" role="status" hidden>Mise à jour en direct interrompue</p>
       <div class="section-head">
         <h2 id="cart-label">Panier (…)</h2>
         <span class="cart-actions">

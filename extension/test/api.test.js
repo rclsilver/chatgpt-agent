@@ -222,6 +222,29 @@ test("events retries after an error and reports it", async () => {
   assert.equal(errors[0].status, 502);
 });
 
+test("events waits for the promise returned by onError before retrying", async () => {
+  const ac = new AbortController();
+  const order = [];
+  let connections = 0;
+  const fetch = async () => {
+    connections++;
+    order.push(`connect ${connections}`);
+    if (connections === 1) return jsonResponse(401, { error: "unauthorized" });
+    ac.abort();
+    throw new DOMException("aborted", "AbortError");
+  };
+  const api = createApi({ baseUrl: base, getToken: async () => "t", fetch });
+  await api.events(() => {}, ac.signal, {
+    onError: async () => {
+      order.push("refresh start");
+      await new Promise((r) => setTimeout(r, 10));
+      order.push("refresh end");
+    },
+    sleep: async () => order.push("sleep"),
+  });
+  assert.deepEqual(order, ["connect 1", "refresh start", "refresh end", "sleep", "connect 2"]);
+});
+
 test("events decodes a multi-byte character split across chunks", async () => {
   const ac = new AbortController();
   const got = [];

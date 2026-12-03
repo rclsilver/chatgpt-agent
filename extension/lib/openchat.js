@@ -1,5 +1,6 @@
 // "Ouvrir dans ChatGPT": fetches every cart photo, opens a new chatgpt.com
-// tab, has the content script attach the photos, then empties the cart. Pure:
+// tab, has the content script attach the photos, then removes the photos sent
+// from the cart (photos added meanwhile stay). Pure:
 // the API and the tab operations are injected (background.js gives the
 // browser ones), so it runs under node --test.
 
@@ -14,7 +15,7 @@ export const MESSAGES = {
   empty: "Panier vide",
   tooLarge: "Photos trop volumineuses (200 Mo max au total)",
   attachFailed: "Impossible de joindre les photos dans ChatGPT (page modifiée ?)",
-  notCleared: "Photos jointes, mais le panier n'a pas pu être vidé",
+  notCleared: "Photos jointes, mais elles n'ont pas pu être retirées du panier",
 };
 
 const EXT = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" };
@@ -45,14 +46,16 @@ function failure(code, message, status = 0) {
 
 /**
  * createOpener({api, openTab, attach, notify}) → {open, busy}
- *   api: {cart(), fileBlob(path) → {type, bytes, name}, clearCart()}
+ *   api: {cart(), fileBlob(path) → {type, bytes, name}, removeFromCart(id)}
  *   openTab(url) → tabId once the page has loaded (rejects otherwise)
  *   attach(tabId, files: [{name, type, bytes}]) → {ok, error?}
  *   notify(step): "prepare" | "open" | "attach" | "done" (progress for the UI)
  *   toError(err) → {status, code} (API errors as the sidebar knows them)
  * open() never rejects; it resolves
  *   {ok:true, warning?} or {ok:false, error:{status, code}, message}.
- * The cart is only emptied once the content script confirmed the attachment.
+ * The items sent are removed from the cart (one idempotent DELETE each) only
+ * once the content script confirmed the attachment; items added to the cart
+ * meanwhile are kept.
  * One operation at a time: a second open() meanwhile answers "busy".
  */
 const defaultToError = (err) => ({ status: err?.status ?? 0, code: err?.code || "error" });
@@ -104,10 +107,10 @@ export function createOpener({ api, openTab, attach, notify = () => {}, toError 
       return failure(typeof res?.error === "string" ? res.error : "attach_failed", MESSAGES.attachFailed);
     }
 
-    try {
-      await api.clearCart();
-    } catch (err) {
-      console.warn("chatgpt-agent: clearCart", err);
+    const removed = await Promise.allSettled(items.map((item) => api.removeFromCart(item.id)));
+    const failed = removed.filter((r) => r.status === "rejected");
+    if (failed.length > 0) {
+      console.warn("chatgpt-agent: removeFromCart", failed.map((r) => r.reason));
       return { ok: true, warning: MESSAGES.notCleared };
     }
     return { ok: true };

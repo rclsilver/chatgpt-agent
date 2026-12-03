@@ -17,9 +17,25 @@ export function isCartView(v) {
   );
 }
 
-/** True for a phone list [{id,createdAt,fileUrl}]. */
+/** True for a phone list [{id,createdAt,thumbUrl?,fileUrl}]. */
 export function isPhoneList(v) {
-  return Array.isArray(v) && v.every((s) => isObj(s) && isStr(s.id) && isStr(s.createdAt) && isStr(s.fileUrl));
+  return (
+    Array.isArray(v) &&
+    v.every((s) => isObj(s) && isStr(s.id) && isStr(s.createdAt) && isStr(s.fileUrl) && (s.thumbUrl === undefined || isStr(s.thumbUrl)))
+  );
+}
+
+/** The thumbnail path of a phone photo (its file for a service without thumbnails). */
+export function phoneThumbUrl(shot) {
+  return shot.thumbUrl || shot.fileUrl;
+}
+
+/**
+ * True for a broadcast state that knows nothing ({cart:null, phone:null}):
+ * the background's event stream stopped or was reset.
+ */
+export function isStoppedState(s) {
+  return isObj(s) && s.cart === null && s.phone === null;
 }
 
 /**

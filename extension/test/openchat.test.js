@@ -5,16 +5,20 @@ import { CHATGPT_URL, MAX_TOTAL_BYTES, MESSAGES, createOpener, uniqueNames } fro
 
 const item = (id, fileUrl) => ({ id, kind: "immich", ref: `r${id}`, thumbUrl: fileUrl, fileUrl });
 
-function fakes({ items, files = {}, attachResult = { ok: true } } = {}) {
+function fakes({ items, files = {}, attachResult = { ok: true }, removeError } = {}) {
   const log = [];
   const cartItems = items ?? [item(1, "/api/assets/a/file"), item(2, "/api/phone/p/file")];
   const api = {
-    cart: async () => ({ items: cartItems, max: 10 }),
+    cart: async () => ({ items: [...cartItems], max: 10 }),
     fileBlob: async (path) => {
       log.push(`fileBlob ${path}`);
       const f = files[path];
       if (f instanceof Error) throw f;
       return f ?? { type: "image/jpeg", bytes: new ArrayBuffer(3), name: "" };
+    },
+    removeFromCart: async (id) => {
+      log.push(`removeFromCart ${id}`);
+      if (removeError?.(id)) throw removeError(id);
     },
     clearCart: async () => {
       log.push("clearCart");
@@ -32,7 +36,7 @@ function fakes({ items, files = {}, attachResult = { ok: true } } = {}) {
   return { log, steps, opener: createOpener({ api, openTab, attach, notify: (s) => steps.push(s) }) };
 }
 
-test("fetches every photo, opens ChatGPT, attaches, then clears the cart", async () => {
+test("fetches every photo, opens ChatGPT, attaches, then removes the photos sent from the cart", async () => {
   const f = fakes({ files: { "/api/assets/a/file": { type: "image/jpeg", bytes: new ArrayBuffer(3), name: "IMG_1.jpg" } } });
   assert.deepEqual(await f.opener.open(), { ok: true });
   assert.deepEqual(f.log, [
@@ -40,7 +44,8 @@ test("fetches every photo, opens ChatGPT, attaches, then clears the cart", async
     "fileBlob /api/phone/p/file",
     `openTab ${CHATGPT_URL}`,
     "attach 7 IMG_1.jpg,photo-2.jpg",
-    "clearCart",
+    "removeFromCart 1",
+    "removeFromCart 2",
   ]);
   assert.deepEqual(f.steps, ["prepare", "open", "attach", "done"]);
 });
@@ -51,14 +56,14 @@ test("a fileBlob error aborts before opening ChatGPT and keeps the cart", async 
   assert.equal(res.ok, false);
   assert.equal(res.error.code, "no_fullsize");
   assert.equal(res.message, "Photo 2 non convertible (format ou taille)");
-  assert.ok(!f.log.some((l) => l.startsWith("openTab") || l === "clearCart"), f.log.join("\n"));
+  assert.ok(!f.log.some((l) => l.startsWith("openTab") || l.startsWith("removeFromCart")), f.log.join("\n"));
 });
 
 test("other fileBlob errors use the usual messages", async () => {
   const f = fakes({ files: { "/api/assets/a/file": new ApiError(502, "immich_unavailable") } });
   const res = await f.opener.open();
   assert.equal(res.message, "Immich injoignable");
-  assert.ok(!f.log.includes("clearCart"));
+  assert.ok(!f.log.some((l) => l.startsWith("removeFromCart")));
 });
 
 test("aborts when the photos exceed the total size", async () => {
@@ -74,7 +79,7 @@ test("keeps the cart when the content script cannot attach", async () => {
   const res = await f.opener.open();
   assert.equal(res.ok, false);
   assert.equal(res.message, MESSAGES.attachFailed);
-  assert.ok(!f.log.includes("clearCart"));
+  assert.ok(!f.log.some((l) => l.startsWith("removeFromCart")));
 });
 
 test("keeps the cart when the tab cannot be opened or scripted", async () => {
@@ -85,7 +90,7 @@ test("keeps the cart when the tab cannot be opened or scripted", async () => {
   });
   const res = await f.opener.open();
   assert.equal(res.message, MESSAGES.attachFailed);
-  assert.ok(!f.log.includes("clearCart"));
+  assert.ok(!f.log.some((l) => l.startsWith("removeFromCart")));
 });
 
 test("an empty cart does not open ChatGPT", async () => {
@@ -111,4 +116,34 @@ test("only one operation at a time", async () => {
 
 test("uniqueNames suffixes duplicates", () => {
   assert.deepEqual(uniqueNames(["a.jpg", "A.jpg", "a.jpg", "b"]), ["a.jpg", "A (2).jpg", "a (3).jpg", "b"]);
+});
+
+test("items added to the cart while ChatGPT opens are kept", async () => {
+  const items = [item(1, "/api/assets/a/file")];
+  const f = fakes({
+    items,
+    attachResult: () => {
+      items.push(item(3, "/api/assets/c/file")); // added from another tab meanwhile
+      return { ok: true };
+    },
+  });
+  assert.deepEqual(await f.opener.open(), { ok: true });
+  assert.deepEqual(
+    f.log.filter((l) => l.startsWith("removeFromCart") || l === "clearCart"),
+    ["removeFromCart 1"],
+  );
+});
+
+test("a failed removal still reports success, with a warning", async () => {
+  const f = fakes({ removeError: (id) => (id === 2 ? new ApiError(0, "network") : null) });
+  const orig = console.warn;
+  console.warn = () => {};
+  let res;
+  try {
+    res = await f.opener.open();
+  } finally {
+    console.warn = orig;
+  }
+  assert.deepEqual(res, { ok: true, warning: MESSAGES.notCleared });
+  assert.deepEqual(f.log.filter((l) => l.startsWith("removeFromCart")), ["removeFromCart 1", "removeFromCart 2"]);
 });

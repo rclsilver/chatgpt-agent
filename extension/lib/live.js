@@ -8,9 +8,9 @@ import { SignedOutError } from "./auth.js";
  * createLiveEvents({api, session, store}) → {start, stop, running}.
  *   start(): opens the stream unless already open (idempotent).
  *   stop(): closes it and forgets the state (sign-out).
- * A 401 from the service forces a token refresh before the next attempt; a
- * second 401 in a row (or a finished session) stops the stream until the
- * next start().
+ * A 401 from the service forces a token refresh, awaited before the next
+ * attempt; a second 401 in a row after a successful refresh (or a finished
+ * session) stops the stream until the next start().
  */
 export function createLiveEvents({ api, session, store }) {
   let ac = null;
@@ -40,10 +40,17 @@ export function createLiveEvents({ api, session, store }) {
       stop();
       return;
     }
-    session.forceRefresh().catch((e) => {
+    // Returned to api.events, which waits for it before reconnecting: the
+    // next attempt uses the new token, never the refused one.
+    return session.forceRefresh().catch((e) => {
       if (e instanceof SignedOutError) {
         if (ac === own) stop();
-      } else console.warn("chatgpt-agent: token refresh", e);
+        return;
+      }
+      console.warn("chatgpt-agent: token refresh", e);
+      // The token could not be renewed (network…): the next 401 tries again
+      // rather than counting as a refusal of a fresh token.
+      if (ac === own) unauthorized = 0;
     });
   }
 

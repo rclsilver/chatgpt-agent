@@ -124,3 +124,48 @@ test("other errors keep the stream (api.events retries by itself)", async () => 
   assert.equal(live.running(), true);
   assert.equal(api.runs[0].signal.aborted, false);
 });
+
+test("the reconnection waits for the forced token refresh", async () => {
+  const api = fakeApi();
+  let release;
+  let refreshed = false;
+  const session = {
+    forceRefresh: () =>
+      new Promise((r) => (release = r)).then(() => {
+        refreshed = true;
+      }),
+  };
+  const live = createLiveEvents({ api, session, store: createStateStore() });
+  live.start();
+  let settled = false;
+  const wait = Promise.resolve(api.runs[0].opts.onError(new ApiError(401, "unauthorized"))).then(() => (settled = true));
+  await tick();
+  assert.equal(settled, false, "api.events must not reconnect before the refresh ends");
+  release();
+  await wait;
+  assert.equal(refreshed, true);
+  assert.equal(live.running(), true);
+});
+
+test("a failed refresh (network) does not count as a refused token", async () => {
+  const api = fakeApi();
+  let refreshes = 0;
+  const session = {
+    forceRefresh: async () => {
+      refreshes++;
+      if (refreshes === 1) throw new Error("network");
+    },
+  };
+  const live = createLiveEvents({ api, session, store: createStateStore() });
+  live.start();
+  const orig = console.warn;
+  console.warn = () => {};
+  try {
+    await api.runs[0].opts.onError(new ApiError(401, "unauthorized"));
+    await api.runs[0].opts.onError(new ApiError(401, "unauthorized"));
+  } finally {
+    console.warn = orig;
+  }
+  assert.equal(refreshes, 2);
+  assert.equal(live.running(), true);
+});

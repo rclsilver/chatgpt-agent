@@ -22,7 +22,7 @@
 - Phone upload token: random 32 bytes base64url, TTL `10m`, usable for several photos during its lifetime. Accepted types JPEG/PNG/WebP, ≤ 20 MiB each. Rate limit 30 uploads per 10 min per client IP.
 - Phone photos are kept until deleted by hand; they are not sent to Immich.
 - Only users listed in `OIDC_ALLOWED_USERS` (`preferred_username`, comma-separated) may use the API.
-- The ChatGPT DOM interaction lives in `extension/content/chatgpt.js` only.
+- The ChatGPT DOM interaction lives in `extension/lib/drop.js` + `extension/content/chatgpt.js` only (the selectors in `lib/drop.js`).
 - Firefox desktop only, fixed extension ID `chatgpt-agent@rclsilver.github.io`, signed unlisted on AMO.
 
 ## Review Focus
@@ -59,7 +59,8 @@ chatgpt-agent/
   extension/lib/api.js               API client (pure, testable)
   extension/lib/auth.js              PKCE helpers (pure, testable)
   extension/sidebar/{index.html,sidebar.js,sidebar.css}
-  extension/content/chatgpt.js       file drop into chatgpt.com (only DOM-coupled file)
+  extension/lib/drop.js              ChatGPT selectors and file drop (DOM-coupled, with content/chatgpt.js)
+  extension/content/chatgpt.js       file drop into chatgpt.com (DOM-coupled, with lib/drop.js)
   extension/test/*.test.js
   Dockerfile, .github/workflows/release.yml, Makefile, README.md
   docs/superpowers/{specs,plans}/
@@ -264,7 +265,7 @@ home-deployment-kubernetes/apps/
 **Interfaces:**
 - `lib/drop.js` (pure, DOM injected): `waitFor(find: () => Element|null, {timeoutMs, intervalMs, now, sleep}) → Promise<Element>` (rejects `Error("timeout")`); `attachFiles(doc, files: File[], {timeoutMs=20000}) → Promise<void>`: waits for the file input of the composer, sets `input.files` from a `DataTransfer`, dispatches `change` (bubbles); then waits until the composer shows `files.length` attachment previews, else rejects `Error("attach_failed")`. Selectors are constants at the top of the file, chosen by inspecting chatgpt.com at implementation time (fallback: dispatch `dragenter/dragover/drop` with the `DataTransfer` on the composer).
 - `content/chatgpt.js`: listens for `{type:"attach", files:[{name,type,bytes:ArrayBuffer}]}`, builds `File`s, calls `attachFiles`, answers `{ok:true}` or `{ok:false, error}`.
-- background `openInChatGPT()`: fetch every cart item via `api.fileBlob(fileUrl)` (abort on any error, keep cart, report which item failed — e.g. 422 `no_fullsize` → "Photo non convertible"), `tabs.create({url:"https://chatgpt.com/"})`, wait for `status:"complete"`, `scripting.executeScript` the content script, send `attach`; on `{ok:true}` call `api.clearCart()`; otherwise keep the cart and show "Impossible de joindre les photos dans ChatGPT (page modifiée ?)".
+- background `openInChatGPT()`: fetch every cart item via `api.fileBlob(fileUrl)` (abort on any error, keep cart, report which item failed — e.g. 422 `no_fullsize` → "Photo non convertible"), `tabs.create({url:"https://chatgpt.com/"})`, wait for `status:"complete"`, `scripting.executeScript` the content script, send `attach`; on `{ok:true}` remove the items sent with `api.removeFromCart(id)` each (idempotent; items added meanwhile stay); otherwise keep the cart and show "Impossible de joindre les photos dans ChatGPT (page modifiée ?)".
 
 - [ ] **Step 1: Failing tests** (`drop.test.js`, with a minimal fake document object; no jsdom dependency): `waitFor` resolves when element appears at t=300 ms; rejects `timeout` at 20 s; `attachFiles` rejects `attach_failed` when previews never reach the file count.
 - [ ] **Step 2:** `npm test` → FAIL. **Step 3:** Implement. **Step 4:** `npm test` → PASS.

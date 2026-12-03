@@ -396,3 +396,8 @@ button:disabled {
   bottom: auto;
   top: 8px;
 }
+
+.live-stale {
+  font-size: 0.85em;
+  font-style: italic;
+}

@@ -8,17 +8,19 @@ import {
   cartFullMessage,
   cartRefs,
   phoneNewestFirst,
+  phoneThumbUrl,
+  isStoppedState,
 } from "../lib/state.js";
 
 const cart = {
   items: [
     { id: 1, kind: "immich", ref: "a1", thumbUrl: "/api/assets/a1/thumbnail", fileUrl: "/api/assets/a1/file" },
-    { id: 2, kind: "phone", ref: "p1", thumbUrl: "/api/phone/p1/file", fileUrl: "/api/phone/p1/file" },
+    { id: 2, kind: "phone", ref: "p1", thumbUrl: "/api/phone/p1/thumbnail", fileUrl: "/api/phone/p1/file" },
   ],
   max: 10,
 };
 const phone = [
-  { id: "p1", createdAt: "2026-12-03T10:00:00Z", fileUrl: "/api/phone/p1/file" },
+  { id: "p1", createdAt: "2026-12-03T10:00:00Z", thumbUrl: "/api/phone/p1/thumbnail", fileUrl: "/api/phone/p1/file" },
   { id: "p2", createdAt: "2026-12-03T11:00:00Z", fileUrl: "/api/phone/p2/file" },
 ];
 
@@ -88,6 +90,19 @@ test("view validators", () => {
   assert.equal(isPhoneList(phone), true);
   assert.equal(isPhoneList([]), true);
   assert.equal(isPhoneList([{ id: 1, createdAt: "x", fileUrl: "/f" }]), false);
+  assert.equal(isPhoneList([{ id: "p", createdAt: "x", fileUrl: "/f", thumbUrl: 3 }]), false);
+});
+
+test("phone thumbnails use thumbUrl, falling back to the file", () => {
+  assert.equal(phoneThumbUrl(phone[0]), "/api/phone/p1/thumbnail");
+  assert.equal(phoneThumbUrl(phone[1]), "/api/phone/p2/file");
+});
+
+test("isStoppedState is true only for an all-null state", () => {
+  assert.equal(isStoppedState({ cart: null, phone: null }), true);
+  assert.equal(isStoppedState({ cart, phone: null }), false);
+  assert.equal(isStoppedState({ cart: null, phone: [] }), false);
+  assert.equal(isStoppedState(null), false);
 });
 
 test("cart texts and helpers", () => {

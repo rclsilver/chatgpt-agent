@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatCountdown, remainingMs, qrDataUrl } from "../lib/qr.js";
+import { formatCountdown, formatValidity, remainingMs, qrDataUrl } from "../lib/qr.js";
 
 test("formatCountdown shows m:ss rounded up to the second", () => {
   assert.equal(formatCountdown(600_000), "10:00");
@@ -27,4 +27,11 @@ test("qrDataUrl builds a PNG data URL and rejects non-base64", () => {
   assert.throws(() => qrDataUrl(""), /invalid/);
   assert.throws(() => qrDataUrl('x"><script>'), /invalid/);
   assert.throws(() => qrDataUrl(undefined), /invalid/);
+});
+
+test("formatValidity rounds to the minute, at least 1", () => {
+  assert.equal(formatValidity(10 * 60_000 - 300), "10 min");
+  assert.equal(formatValidity(30 * 60_000), "30 min");
+  assert.equal(formatValidity(10_000), "1 min");
+  assert.equal(formatValidity(NaN), "1 min");
 });
