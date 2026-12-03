@@ -16,6 +16,7 @@ import (
 	"github.com/rclsilver/chatgpt-agent/internal/events"
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
 	"github.com/rclsilver/chatgpt-agent/internal/store"
+	"github.com/rclsilver/chatgpt-agent/internal/upload"
 )
 
 const (
@@ -30,7 +31,7 @@ const (
 	immichJSONTimeout = 30 * time.Second
 )
 
-// Deps are the API's collaborators. Uploads join in a later task.
+// Deps are the API's collaborators.
 type Deps struct {
 	Store  *store.Store
 	Immich *immich.Client
@@ -39,6 +40,9 @@ type Deps struct {
 	// Events receives the "cart" and "phone" views after every change and
 	// serves /api/events.
 	Events *events.Hub
+	// Tokens issues the phone upload tokens (POST /api/upload-tokens); the
+	// route is absent when nil.
+	Tokens *upload.Tokens
 	Cfg    config.Config
 }
 
@@ -79,6 +83,9 @@ func New(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/phone/{id}/file", s.phoneFile)
 	mux.HandleFunc("DELETE /api/phone/{id}", s.deletePhone)
 	mux.Handle("GET /api/events", deps.Events)
+	if deps.Tokens != nil {
+		mux.HandleFunc("POST /api/upload-tokens", s.issueUploadToken)
+	}
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not_found", nil)

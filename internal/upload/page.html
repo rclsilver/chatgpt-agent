@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Envoyer des photos</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 1.25rem; font: 17px/1.4 system-ui, -apple-system, sans-serif; color: #1d1d1f; background: #f5f5f7; }
+  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+  label.pick { display: block; padding: 1.1rem; border: 2px dashed #8e8e93; border-radius: 14px; text-align: center; background: #fff; cursor: pointer; }
+  label.pick input { display: block; margin: .75rem auto 0; max-width: 100%; }
+  button { width: 100%; margin-top: 1rem; padding: .9rem; font-size: 1.05rem; border: 0; border-radius: 12px; background: #0a84ff; color: #fff; }
+  button:disabled { background: #a1a1a6; }
+  #status { margin: 1rem 0 0; font-weight: 600; }
+  #status.error { color: #c62828; }
+  ul { list-style: none; padding: 0; margin: 1rem 0 0; }
+  li { display: flex; align-items: center; gap: .75rem; padding: .5rem; margin-bottom: .5rem; background: #fff; border-radius: 10px; }
+  li img { width: 56px; height: 56px; object-fit: cover; border-radius: 8px; flex: none; background: #e5e5ea; }
+  li .name { font-size: .85rem; color: #6e6e73; overflow-wrap: anywhere; }
+  li .msg.ok { color: #1b7f3b; }
+  li .msg.warn { color: #a15c00; }
+  li .msg.error { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>Envoyer des photos</h1>
+<form id="form">
+  <label class="pick">Choisir des photos
+    <input id="photos" name="photos" type="file" accept="image/*" multiple>
+  </label>
+  <button id="send" type="submit" disabled>Envoyer</button>
+</form>
+<p id="status" role="status"></p>
+<ul id="results"></ul>
+<script src="/u/static/upload.js"></script>
+</body>
+</html>

@@ -26,6 +26,12 @@ then drop them all into a new ChatGPT conversation.
 
 `GET /healthz` answers `200 ok`.
 
+Phone upload: `POST /api/upload-tokens` returns a QR code for the public page
+`/u/<token>` (no Keycloak; JPEG/PNG/WebP up to 20 MiB, 30 photos per 10 min
+per client IP). Tokens are kept in memory only: a restart invalidates the QR
+codes currently shown. `X-Forwarded-For` is only trusted from the pod network
+`10.244.0.0/16` (Traefik).
+
 ## Development
 
 ```sh

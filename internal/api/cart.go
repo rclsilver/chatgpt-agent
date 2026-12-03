@@ -1,12 +1,17 @@
 package api
 
 import (
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
 	"strconv"
+	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/rclsilver/chatgpt-agent/internal/events"
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
@@ -135,4 +140,25 @@ func (s *server) deletePhone(w http.ResponseWriter, r *http.Request) {
 		s.Events.PublishCart(r.Context(), s.Store, s.Cfg.CartMax)
 	}
 	noContentUnlessFailed(w, r, err)
+}
+
+// qrSize is the side of the QR code PNG, in pixels.
+const qrSize = 256
+
+// issueUploadToken answers 201 {"url","expiresAt","qrPng"}: the public phone
+// upload URL, its expiry (RFC 3339) and a base64 PNG QR code encoding the URL.
+// Tokens live in memory: a restart invalidates the QR codes shown.
+func (s *server) issueUploadToken(w http.ResponseWriter, r *http.Request) {
+	token, expires := s.Tokens.Issue()
+	url := s.Cfg.PublicURL + "/u/" + token
+	png, err := qrcode.Encode(url, qrcode.Medium, qrSize)
+	if err != nil {
+		writeError(w, r, fmt.Errorf("encode QR code: %w", err))
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"url":       url,
+		"expiresAt": expires.UTC().Format(time.RFC3339),
+		"qrPng":     base64.StdEncoding.EncodeToString(png),
+	})
 }

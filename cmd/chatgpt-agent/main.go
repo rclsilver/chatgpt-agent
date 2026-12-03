@@ -18,6 +18,13 @@ import (
 	"github.com/rclsilver/chatgpt-agent/internal/events"
 	"github.com/rclsilver/chatgpt-agent/internal/immich"
 	"github.com/rclsilver/chatgpt-agent/internal/store"
+	"github.com/rclsilver/chatgpt-agent/internal/upload"
+)
+
+// Phone uploads allowed per client IP and window.
+const (
+	uploadRateLimit  = 30
+	uploadRateWindow = 10 * time.Minute
 )
 
 func main() {
@@ -54,6 +61,9 @@ func serve() error {
 	}
 
 	hub := events.NewHub()
+	// Upload tokens live in memory only: a restart invalidates the QR codes
+	// currently shown.
+	tokens := upload.NewTokens(cfg.UploadTTL, time.Now)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -64,8 +74,13 @@ func serve() error {
 		Immich: immich.New(cfg.ImmichURL, cfg.ImmichAPIKey, immichHTTPClient()),
 		Auth:   verifier.Middleware,
 		Events: hub,
+		Tokens: tokens,
 		Cfg:    cfg,
 	}))
+
+	// Public phone upload page: protected by its token, not by Keycloak.
+	mux.Handle("/u/", upload.NewHandler(tokens, st, hub, cfg.CartMax,
+		upload.NewLimiter(uploadRateLimit, uploadRateWindow, time.Now)))
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
