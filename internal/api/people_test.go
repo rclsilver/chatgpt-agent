@@ -210,6 +210,38 @@ func TestAssetFileUnknownSizeSendsOriginal(t *testing.T) {
 	}
 }
 
+// Unknown EXIF size, but Immich announces an original over MaxSendBytes: the
+// original is not streamed, the fullsize logic applies instead.
+func TestAssetFileUnknownSizeTooBigOriginal(t *testing.T) {
+	for _, hasFullsize := range []bool{true, false} {
+		a := fakeAsset{id: assetA, mime: "image/jpeg", name: "big.jpg", hasFullsize: hasFullsize}
+		meta := a.handler(t)
+		e := newEnv(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/assets/"+assetA+"/original" {
+				w.Header().Set("Content-Type", "image/jpeg")
+				w.Header().Set("Content-Length", fmt.Sprint(MaxSendBytes+1))
+				w.WriteHeader(http.StatusOK)
+				return // body never read by the API
+			}
+			meta(w, r)
+		})
+		w := e.do("GET", "/api/assets/"+assetA+"/file", "")
+		if hasFullsize {
+			if w.Code != 200 || w.Body.String() != "FULLSIZE" || w.Header().Get("X-Chatgpt-Agent-Source") != "fullsize" {
+				t.Fatalf("status %d body %q source %q", w.Code, w.Body, w.Header().Get("X-Chatgpt-Agent-Source"))
+			}
+			if got := w.Header().Get("Content-Disposition"); got != "attachment; filename=big.jpg" {
+				t.Errorf("Content-Disposition = %q", got)
+			}
+			continue
+		}
+		body := wantError(t, w, http.StatusUnprocessableEntity, "no_fullsize")
+		if body["reason"] != "too_large" {
+			t.Errorf("reason = %q, want too_large", body["reason"])
+		}
+	}
+}
+
 func TestAssetFileHeic(t *testing.T) {
 	a := fakeAsset{id: assetA, mime: "image/heic", name: "IMG_2.HEIC", size: 3 * mib, hasFullsize: true}
 	e := newEnv(t, a.handler(t))

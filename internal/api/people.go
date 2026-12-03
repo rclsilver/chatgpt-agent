@@ -77,8 +77,10 @@ func (s *server) thumbnail(w http.ResponseWriter, r *http.Request, pathFor func(
 // formats (HEIC, RAW…) when enabled, and redirects otherwise: that becomes
 // 422 {"error":"no_fullsize","reason":"too_large"|"unsupported_format"}.
 //
-// A FileSize of 0 means Immich has no size in EXIF; the original is sent then,
-// as the size cannot be known in advance.
+// A FileSize of 0 means Immich has no size in EXIF; the original is requested
+// then, and if Immich's Content-Length exceeds MaxSendBytes it is dropped in
+// favour of the fullsize rule above. An original without Content-Length is
+// streamed as is.
 func (s *server) assetFile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := immich.CheckID(id); err != nil {
@@ -95,17 +97,19 @@ func (s *server) assetFile(w http.ResponseWriter, r *http.Request) {
 
 	web := webMimeTypes[strings.ToLower(asset.OriginalMimeType)]
 	useOriginal := web && asset.FileSize <= MaxSendBytes
-	var (
-		p      string
-		source string
-	)
+	var resp *http.Response
 	if useOriginal {
-		p, source = mustPath(immich.AssetOriginalPath(id)), "original"
-	} else {
-		p, source = mustPath(immich.AssetFullsizePath(id)), "fullsize"
+		resp, err = s.Immich.Stream(r.Context(), mustPath(immich.AssetOriginalPath(id)))
+		if err == nil && asset.FileSize == 0 && resp.ContentLength > MaxSendBytes {
+			resp.Body.Close()
+			useOriginal = false
+		}
 	}
-
-	resp, err := s.Immich.Stream(r.Context(), p)
+	source := "original"
+	if !useOriginal {
+		source = "fullsize"
+		resp, err = s.Immich.Stream(r.Context(), mustPath(immich.AssetFullsizePath(id)))
+	}
 	if errors.Is(err, immich.ErrNoRendition) && !useOriginal {
 		reason := "unsupported_format"
 		if web {
