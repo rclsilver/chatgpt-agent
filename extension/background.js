@@ -1,13 +1,20 @@
 // Background script: the only part of the extension that talks to the
-// network. Holds the Keycloak session and answers the sidebar's messages:
+// network. Holds the Keycloak session and the browser's single live event
+// stream, and answers the sidebar's messages:
 //   {type:"auth", action:"status"|"signIn"|"signOut"}
 //   {type:"api", method, args}
+//   {type:"getState"} → current {cart, phone} (null until known)
 // with {result} or {error:{status, code, reason?, message?}}. Binary results
 // (thumbnails) are sent as {type, bytes: ArrayBuffer}.
+//   {type:"openInChatGPT"} → {ok:true} | {ok:false, error}
+// Every cart/phone change is broadcast to the open sidebars as
+//   {type:"state", cart, phone}.
 
 import { OIDC_CLIENT_ID, OIDC_ISSUER, SERVICE_URL } from "./lib/config.js";
 import { createSession, SignedOutError } from "./lib/auth.js";
 import { ApiError, createApi } from "./lib/api.js";
+import { createStateStore } from "./lib/state.js";
+import { createLiveEvents } from "./lib/live.js";
 
 const fetchFn = (...args) => fetch(...args);
 
@@ -21,6 +28,30 @@ const session = createSession({
 });
 
 const api = createApi({ baseUrl: SERVICE_URL, getToken: session.getToken, fetch: fetchFn });
+
+// ---------------------------------------------------------------- live state
+
+const store = createStateStore();
+const live = createLiveEvents({ api, session, store });
+
+store.subscribe(({ cart, phone }) => {
+  // Rejects when no sidebar is open: nothing to do.
+  browser.runtime.sendMessage({ type: "state", cart, phone }).catch(() => {});
+});
+
+// Sign-in or sign-out (from any window, or a refused refresh token).
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !("tokens" in changes)) return;
+  if (changes.tokens.newValue) live.start();
+  else live.stop();
+});
+
+// The event page may have been suspended: reopen the stream on start-up.
+session.isSignedIn().then((signedIn) => {
+  if (signedIn) live.start();
+});
+
+// ---------------------------------------------------------------- messages
 
 // Methods the sidebar may call (events go through the background only).
 const API_METHODS = new Set([
@@ -67,13 +98,21 @@ async function auth(action) {
       return { signedIn: await session.isSignedIn() };
     case "signIn":
       await session.signIn();
+      live.start(); // also after a re-sign-in that kept the session
       return { signedIn: true };
     case "signOut":
       await session.signOut();
+      live.stop();
       return { signedIn: false };
     default:
       throw new Error(`unknown auth action ${action}`);
   }
+}
+
+async function getState() {
+  // Opening a sidebar wakes the event page up: make sure the stream runs.
+  if (!live.running() && (await session.isSignedIn())) live.start();
+  return store.get();
 }
 
 function fromExtensionPage(sender) {
@@ -83,9 +122,14 @@ function fromExtensionPage(sender) {
 
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!fromExtensionPage(sender) || !msg || typeof msg !== "object") return undefined;
+  if (msg.type === "openInChatGPT") {
+    // Implemented in Task 10.
+    return Promise.resolve({ ok: false, error: "not_implemented" });
+  }
   let work;
   if (msg.type === "api") work = () => callApi(msg.method, msg.args);
   else if (msg.type === "auth") work = () => auth(msg.action);
+  else if (msg.type === "getState") work = getState;
   else return undefined;
   return work().then(
     (result) => ({ result }),

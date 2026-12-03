@@ -37,6 +37,12 @@
         <button id="picker-more" type="button" hidden>Plus de personnes</button>
       </section>
 
+      <details id="phone-section" class="phone-section" open>
+        <summary><h2>Téléphone (<span id="phone-count">0</span>)</h2></summary>
+        <div id="phone-grid" class="grid phone-grid"></div>
+        <p id="phone-empty" class="hint" hidden>Aucune photo. Clique sur « QR » et envoie des photos depuis ton téléphone.</p>
+      </details>
+
       <section id="person" hidden>
         <div class="section-head">
           <h2 id="person-name"></h2>
@@ -55,6 +61,32 @@
         <button id="signout" type="button" class="link">Se déconnecter</button>
       </footer>
     </main>
+
+    <section id="cartbar" class="cartbar" hidden>
+      <div id="qr" class="qr" hidden>
+        <div class="section-head">
+          <h2>Envoyer depuis le téléphone</h2>
+          <button id="qr-close" type="button" class="icon" title="Fermer">×</button>
+        </div>
+        <img id="qr-img" class="qr-img" alt="QR code de la page d'envoi" width="256" height="256" />
+        <div class="qr-url">
+          <input id="qr-url" type="text" readonly aria-label="Lien de la page d'envoi" />
+          <button id="qr-copy" type="button">Copier</button>
+        </div>
+        <p class="hint">Expire dans <span id="qr-countdown">0:00</span> · 30 photos max (300 Mo) par QR.</p>
+        <button id="qr-new" type="button">Nouveau QR</button>
+      </div>
+      <div class="section-head">
+        <h2 id="cart-label">Panier (…)</h2>
+        <span class="cart-actions">
+          <button id="cart-clear" type="button">Vider</button>
+          <button id="cart-qr" type="button">QR</button>
+        </span>
+      </div>
+      <div id="cart-items" class="strip cart-items"></div>
+      <p id="cart-empty" class="hint" hidden>Panier vide : ajoute des photos avec « + ».</p>
+      <button id="cart-open" type="button" class="primary wide" disabled>Ouvrir dans ChatGPT</button>
+    </section>
 
     <div id="toast" class="toast" hidden></div>
     <script type="module" src="sidebar.js"></script>

@@ -102,6 +102,15 @@ async function tokenRequest(fetch, endpoint, params) {
   return body;
 }
 
+/** OAuth errors meaning the refresh token (or the client) is no longer accepted. */
+const REFUSED_CODES = new Set(["invalid_grant", "invalid_client"]);
+
+/** True when a refresh failure means the session is over (RFC 6749 §5.2). */
+function refreshRefused(err) {
+  if (!(err instanceof TokenEndpointError)) return false;
+  return err.status === 400 || err.status === 401 || REFUSED_CODES.has(err.code);
+}
+
 /**
  * Session: sign-in, token storage and refresh.
  *
@@ -110,6 +119,7 @@ async function tokenRequest(fetch, endpoint, params) {
  */
 export function createSession({ issuer, clientId, redirectUri, storage, fetch, now = Date.now, launchWebAuthFlow }) {
   let refreshing = null;
+  let signingIn = null;
 
   async function load() {
     const got = await storage.get(STORAGE_KEY);
@@ -145,9 +155,10 @@ export function createSession({ issuer, clientId, redirectUri, storage, fetch, n
       });
     } catch (err) {
       // The identity provider refused the refresh token (expired session,
-      // revoked…): the user must sign in again. Network errors keep the
-      // tokens so that a later attempt can succeed.
-      if (err instanceof TokenEndpointError && err.status >= 400 && err.status < 500) {
+      // revoked…): the user must sign in again. Anything else (network error,
+      // 5xx, rate limiting, a proxy page…) keeps the tokens so that a later
+      // attempt can succeed.
+      if (refreshRefused(err)) {
         await signOut();
         throw new SignedOutError();
       }
@@ -156,21 +167,48 @@ export function createSession({ issuer, clientId, redirectUri, storage, fetch, n
     return store(body, tokens.tokenEndpoint, tokens);
   }
 
-  /** A valid access token, refreshed when < REFRESH_MARGIN_MS is left. */
-  async function getToken() {
-    const tokens = await load();
-    if (!tokens) throw new SignedOutError();
-    if (tokens.expiresAt - now() > REFRESH_MARGIN_MS) return tokens.accessToken;
+  /** Refreshes once for all concurrent callers. */
+  function refreshShared(tokens) {
     if (!refreshing) {
       refreshing = refresh(tokens).finally(() => {
         refreshing = null;
       });
     }
-    return (await refreshing).accessToken;
+    return refreshing;
   }
 
-  /** Interactive sign-in (opens the Keycloak login window). */
-  async function signIn() {
+  /** A valid access token, refreshed when < REFRESH_MARGIN_MS is left. */
+  async function getToken() {
+    const tokens = await load();
+    if (!tokens) throw new SignedOutError();
+    if (tokens.expiresAt - now() > REFRESH_MARGIN_MS) return tokens.accessToken;
+    return (await refreshShared(tokens)).accessToken;
+  }
+
+  /**
+   * Refreshes now, whatever the expiry (the service refused the access
+   * token). Rejects with SignedOutError when the session is over.
+   */
+  async function forceRefresh() {
+    const tokens = await load();
+    if (!tokens) throw new SignedOutError();
+    await refreshShared(tokens);
+  }
+
+  /**
+   * Interactive sign-in (opens the Keycloak login window). Concurrent calls
+   * (two sidebars, a double click) share the same flow.
+   */
+  function signIn() {
+    if (!signingIn) {
+      signingIn = doSignIn().finally(() => {
+        signingIn = null;
+      });
+    }
+    return signingIn;
+  }
+
+  async function doSignIn() {
     const conf = await discover(issuer, fetch);
     const { verifier, challenge } = await createPkce();
     const state = randomString(16);
@@ -193,5 +231,5 @@ export function createSession({ issuer, clientId, redirectUri, storage, fetch, n
     return (await load()) !== null;
   }
 
-  return { signIn, signOut, getToken, isSignedIn };
+  return { signIn, signOut, getToken, forceRefresh, isSignedIn };
 }

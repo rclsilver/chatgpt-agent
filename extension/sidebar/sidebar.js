@@ -1,8 +1,12 @@
 // Sidebar UI. Never talks to the network: every call goes through the
 // background script ({type:"api"} / {type:"auth"} messages). Server and
 // Immich data (person names…) are only ever inserted with textContent.
+// Cart and phone photos come from the background's live state
+// ({type:"state"} broadcasts, {type:"getState"} on start).
 
 import { errorMessage } from "../lib/api.js";
+import { cartFullMessage, cartLabel, cartRefs, isCartView, isPhoneList, phoneNewestFirst } from "../lib/state.js";
+import { formatCountdown, qrDataUrl, remainingMs } from "../lib/qr.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -20,10 +24,10 @@ const authAction = (action) => send({ type: "auth", action });
 
 // ---------------------------------------------------------------- feedback
 
-function showError(err) {
+function showError(err, text = errorMessage(err)) {
   console.warn("chatgpt-agent:", err);
   const signedOut = err?.status === 401;
-  $("banner-text").textContent = errorMessage(err);
+  $("banner-text").textContent = text;
   $("banner-signin").hidden = !signedOut;
   $("banner").hidden = false;
 }
@@ -57,28 +61,29 @@ function el(tag, props = {}, children = []) {
 
 /**
  * Object URLs for thumbnails, fetched lazily (when the image scrolls into
- * view) with limited concurrency. clear() revokes every URL it created.
+ * view) with limited concurrency. clear() revokes every URL it created;
+ * retain(ids) only those of the other ids.
  */
 class ThumbCache {
   constructor(method) {
     this.method = method;
     this.urls = new Map(); // id → Promise<string|null>
-    this.created = [];
-    this.gen = 0;
+    this.created = new Map(); // id → object URL
   }
 
   get(id) {
     if (!this.urls.has(id)) {
-      const gen = this.gen;
+      // Dropped (clear/retain) while loading: the result is discarded.
+      const live = () => this.urls.get(id) === p;
       const p = limit(() => call(this.method, id)).then(
         ({ type, bytes }) => {
-          if (gen !== this.gen) return null;
+          if (!live()) return null;
           const url = URL.createObjectURL(new Blob([bytes], { type }));
-          this.created.push(url);
+          this.created.set(id, url);
           return url;
         },
         (err) => {
-          if (gen === this.gen) this.urls.delete(id);
+          if (live()) this.urls.delete(id);
           if (err?.status === 401 || err?.code === "immich_unavailable") showError(err);
           return null;
         },
@@ -88,11 +93,24 @@ class ThumbCache {
     return this.urls.get(id);
   }
 
+  /** The object URL if already loaded (no flicker on re-render). */
+  ready(id) {
+    return this.created.get(id) || null;
+  }
+
+  /** Forgets (and revokes) everything but the given ids. */
+  retain(ids) {
+    for (const id of [...this.urls.keys()]) {
+      if (ids.has(id)) continue;
+      this.urls.delete(id);
+      const u = this.created.get(id);
+      if (u) URL.revokeObjectURL(u);
+      this.created.delete(id);
+    }
+  }
+
   clear() {
-    this.gen++;
-    for (const u of this.created) URL.revokeObjectURL(u);
-    this.created = [];
-    this.urls.clear();
+    this.retain(new Set());
   }
 }
 
@@ -121,7 +139,12 @@ function pump() {
 }
 
 const faces = new ThumbCache("personThumbnail");
+const pickerFaces = new ThumbCache("personThumbnail");
 const photos = new ThumbCache("assetThumbnail");
+// Cart thumbnails and phone photos, keyed by API path (thumbUrl / fileUrl).
+const files = new ThumbCache("fileBlob");
+
+const caches = { face: faces, pickerFace: pickerFaces, photo: photos, file: files };
 
 const lazy = new IntersectionObserver(
   (entries) => {
@@ -129,8 +152,7 @@ const lazy = new IntersectionObserver(
       if (!entry.isIntersecting) continue;
       const img = entry.target;
       lazy.unobserve(img);
-      const cache = img.dataset.kind === "face" ? faces : photos;
-      cache.get(img.dataset.id).then((url) => {
+      caches[img.dataset.kind].get(img.dataset.id).then((url) => {
         if (url && img.isConnected) img.src = url;
       });
     }
@@ -148,7 +170,9 @@ function thumbImg(kind, id, className, alt = "") {
   const img = el("img", { class: className, alt });
   img.dataset.kind = kind;
   img.dataset.id = id;
-  lazy.observe(img);
+  const url = caches[kind].ready(id);
+  if (url) img.src = url;
+  else lazy.observe(img);
   return img;
 }
 
@@ -194,36 +218,52 @@ function renderPeople() {
 // ---------------------------------------------------------------- picker
 
 let pickerPage = 1;
+// Bumped on open/close: a page answered for an older picker is dropped.
+let pickerGen = 0;
+let pickerLoading = false;
 
 function openPicker() {
+  pickerGen++;
+  pickerFaces.clear();
   $("picker").hidden = false;
   setChildren($("picker-list"));
   pickerPage = 1;
+  pickerLoading = false;
   loadPickerPage();
 }
 
 function closePicker() {
+  pickerGen++;
+  pickerLoading = false;
   $("picker").hidden = true;
   setChildren($("picker-list"));
+  pickerFaces.clear();
 }
 
 async function loadPickerPage() {
+  if (pickerLoading) return;
+  const gen = pickerGen;
+  pickerLoading = true;
   $("picker-more").hidden = true;
   $("picker-status").textContent = "Chargement…";
   let res;
   try {
     res = await call("immichPeople", pickerPage);
   } catch (err) {
+    if (gen !== pickerGen) return;
+    pickerLoading = false;
     $("picker-status").textContent = errorMessage(err);
     showError(err);
     return;
   }
+  if (gen !== pickerGen) return;
+  pickerLoading = false;
   $("picker-status").textContent = "";
   const registered = new Set(state.people.map((p) => p.immichId));
   for (const p of res.people) {
     if (!p.name) continue;
     const already = registered.has(p.id);
-    const btn = el("button", { type: "button", title: p.name }, [thumbImg("face", p.id, "face"), el("span", { text: p.name })]);
+    const btn = el("button", { type: "button", title: p.name }, [thumbImg("pickerFace", p.id, "face"), el("span", { text: p.name })]);
     btn.disabled = already;
     btn.addEventListener("click", () => addPerson(p, btn));
     $("picker-list").append(el("li", {}, [btn]));
@@ -291,7 +331,7 @@ function photoTile(id) {
   const tile = el("div", { class: "tile" }, [
     thumbImg("photo", id, "", "Photo"),
     el("span", { class: "star", text: "★" }),
-    el("button", { type: "button", class: "add", title: "Ajouter au panier", text: "+", onclick: () => addToCart(id) }),
+    el("button", { type: "button", class: "add", title: "Ajouter au panier", text: "+", onclick: () => addToCart("immich", id) }),
   ]);
   tile.dataset.id = id;
   tile.classList.toggle("saved", state.saved.has(id));
@@ -357,11 +397,11 @@ async function toggleSaved(id) {
   renderSaved();
 }
 
-async function addToCart(id) {
+async function addToCart(kind, ref) {
   try {
-    await call("addToCart", "immich", id);
+    await call("addToCart", kind, ref);
   } catch (err) {
-    showError(err);
+    showError(err, err?.code === "cart_full" ? cartFullMessage(liveState.cart) : undefined);
     return;
   }
   toast("Ajoutée au panier");
@@ -397,21 +437,301 @@ async function removePerson() {
   await loadPeople();
 }
 
+// ---------------------------------------------------------------- confirm
+
+/**
+ * Two-click confirmation for a static button: the first click arms it
+ * ("Confirmer ?" for 3 s), the second runs action. Returns a reset function.
+ */
+function confirmButton(btn, action) {
+  const idle = btn.textContent;
+  let timer;
+  const reset = () => {
+    clearTimeout(timer);
+    btn.textContent = idle;
+    btn.classList.remove("danger");
+    delete btn.dataset.armed;
+  };
+  btn.addEventListener("click", () => {
+    if (!btn.dataset.armed) {
+      btn.dataset.armed = "1";
+      btn.textContent = "Confirmer ?";
+      btn.classList.add("danger");
+      timer = setTimeout(reset, 3000);
+      return;
+    }
+    reset();
+    action();
+  });
+  return reset;
+}
+
+// ---------------------------------------------------------------- cart & phone
+
+let signedIn = false;
+const liveState = { cart: null, phone: null };
+let opening = false;
+// Phone photo whose 🗑 waits for the confirming click (survives re-renders).
+let armedPhone = null;
+let armedPhoneTimer;
+
+/** Applies a {cart, phone} state from the background; null parts are unknown. */
+function applyState(s) {
+  if (!signedIn || !s) return;
+  let changed = false;
+  if (isCartView(s.cart)) {
+    liveState.cart = s.cart;
+    changed = true;
+  }
+  if (isPhoneList(s.phone)) {
+    liveState.phone = s.phone;
+    changed = true;
+  }
+  if (changed) renderLive();
+}
+
+async function refreshState() {
+  try {
+    applyState(await send({ type: "getState" }));
+  } catch (err) {
+    console.warn("chatgpt-agent: getState", err);
+  }
+}
+
+function renderLive() {
+  renderCart();
+  renderPhone();
+  // Keep only the object URLs still shown.
+  const keep = new Set();
+  for (const it of liveState.cart?.items || []) keep.add(it.thumbUrl);
+  for (const s of liveState.phone || []) keep.add(s.fileUrl);
+  files.retain(keep);
+}
+
+function cartTile(it) {
+  const tile = el("div", { class: "tile", title: it.kind === "phone" ? "Photo du téléphone" : "Photo Immich" }, [
+    thumbImg("file", it.thumbUrl, "", "Photo"),
+    el("button", { type: "button", class: "remove", title: "Retirer du panier", text: "×", onclick: () => removeFromCart(it.id) }),
+  ]);
+  if (it.kind === "phone") tile.append(el("span", { class: "badge", text: "📱" }));
+  return tile;
+}
+
+function renderCart() {
+  const cart = liveState.cart;
+  const items = cart?.items || [];
+  $("cart-label").textContent = cartLabel(cart);
+  setChildren($("cart-items"), items.map(cartTile));
+  $("cart-empty").hidden = !cart || items.length > 0;
+  $("cart-clear").disabled = items.length === 0;
+  const open = $("cart-open");
+  open.disabled = items.length === 0 || opening;
+  open.textContent = opening ? "Ouverture…" : "Ouvrir dans ChatGPT";
+}
+
+function phoneTile(shot, inCart) {
+  const armed = armedPhone === shot.id;
+  const when = new Date(shot.createdAt);
+  const tile = el("div", { class: "tile", title: Number.isNaN(when.getTime()) ? "" : `Reçue le ${when.toLocaleString("fr-FR")}` }, [
+    thumbImg("file", shot.fileUrl, "", "Photo du téléphone"),
+    el("button", {
+      type: "button",
+      class: armed ? "del danger" : "del",
+      title: armed ? "Cliquer encore pour supprimer" : "Supprimer",
+      text: armed ? "Confirmer ?" : "🗑",
+      onclick: () => deletePhone(shot.id),
+    }),
+  ]);
+  const add = el("button", {
+    type: "button",
+    class: "add",
+    title: inCart ? "Déjà dans le panier" : "Ajouter au panier",
+    text: inCart ? "✓" : "+",
+    onclick: () => addToCart("phone", shot.id),
+  });
+  add.disabled = inCart;
+  tile.append(add);
+  return tile;
+}
+
+function renderPhone() {
+  const known = liveState.phone !== null;
+  const list = phoneNewestFirst(liveState.phone);
+  if (armedPhone && !list.some((s) => s.id === armedPhone)) disarmPhone();
+  const inCart = cartRefs(liveState.cart, "phone");
+  $("phone-count").textContent = known ? String(list.length) : "…";
+  setChildren($("phone-grid"), list.map((s) => phoneTile(s, inCart.has(s.id))));
+  $("phone-empty").hidden = !known || list.length > 0;
+}
+
+function disarmPhone() {
+  clearTimeout(armedPhoneTimer);
+  armedPhone = null;
+}
+
+async function deletePhone(id) {
+  if (armedPhone !== id) {
+    disarmPhone();
+    armedPhone = id;
+    armedPhoneTimer = setTimeout(() => {
+      armedPhone = null;
+      renderPhone();
+    }, 3000);
+    renderPhone();
+    return;
+  }
+  disarmPhone();
+  renderPhone();
+  try {
+    await call("deletePhone", id);
+  } catch (err) {
+    showError(err);
+  }
+  // The new phone list and cart arrive as live events.
+}
+
+async function removeFromCart(id) {
+  try {
+    await call("removeFromCart", id);
+  } catch (err) {
+    showError(err);
+  }
+}
+
+async function clearCart() {
+  try {
+    await call("clearCart");
+  } catch (err) {
+    showError(err);
+  }
+}
+
+async function openInChatGPT() {
+  if (opening) return;
+  opening = true;
+  renderCart();
+  let res;
+  try {
+    res = await browser.runtime.sendMessage({ type: "openInChatGPT" });
+  } catch (err) {
+    res = { ok: false, error: String(err?.message || err) };
+  } finally {
+    opening = false;
+    renderCart();
+  }
+  if (res?.ok) {
+    toast("Photos jointes dans ChatGPT");
+    return;
+  }
+  const code = res?.error || "no_answer";
+  showError({ code }, code === "not_implemented" ? "Pas encore disponible" : `Impossible d'ouvrir ChatGPT (${code})`);
+}
+
+// ---------------------------------------------------------------- QR code
+
+// Bumped on open/close: a token answered for an older panel is dropped.
+let qrGen = 0;
+let qrTimer = null;
+let qrExpiresAt = null;
+
+async function openQr() {
+  const gen = ++qrGen;
+  clearInterval(qrTimer);
+  qrTimer = null;
+  $("qr").hidden = false;
+  $("qr-img").removeAttribute("src");
+  $("qr-url").value = "";
+  $("qr-countdown").textContent = "…";
+  $("qr-new").disabled = true;
+  let res;
+  let src;
+  try {
+    res = await call("uploadToken");
+    src = qrDataUrl(res.qrPng);
+  } catch (err) {
+    if (gen !== qrGen) return;
+    closeQr();
+    showError(err, err?.status === undefined ? "QR code invalide" : undefined);
+    return;
+  }
+  if (gen !== qrGen) return;
+  $("qr-img").src = src;
+  $("qr-url").value = res.url;
+  qrExpiresAt = res.expiresAt;
+  $("qr-new").disabled = false;
+  tickQr();
+  if (gen === qrGen) qrTimer = setInterval(tickQr, 1000);
+}
+
+function tickQr() {
+  const ms = remainingMs(qrExpiresAt);
+  if (ms <= 0) {
+    closeQr();
+    toast("QR code expiré");
+    return;
+  }
+  $("qr-countdown").textContent = formatCountdown(ms);
+}
+
+function closeQr() {
+  qrGen++;
+  clearInterval(qrTimer);
+  qrTimer = null;
+  qrExpiresAt = null;
+  $("qr").hidden = true;
+  $("qr-img").removeAttribute("src");
+  $("qr-url").value = "";
+}
+
+async function copyQrUrl() {
+  const input = $("qr-url");
+  if (!input.value) return;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    toast("Lien copié");
+  } catch {
+    input.select();
+  }
+}
+
 // ---------------------------------------------------------------- session
+
+// While a sidebar is open it asks for the state every 20 s: this keeps the
+// background event page (and its event stream) alive, and wakes it up again
+// if Firefox suspended it.
+const HEARTBEAT_MS = 20_000;
+let heartbeat = null;
 
 async function showSignedIn() {
   $("signed-out").hidden = true;
   $("app").hidden = false;
+  $("cartbar").hidden = false;
+  if (!signedIn) {
+    signedIn = true;
+    renderLive();
+    refreshState();
+    heartbeat = setInterval(refreshState, HEARTBEAT_MS);
+  }
   await loadPeople();
 }
 
 function showSignedOut() {
+  signedIn = false;
+  clearInterval(heartbeat);
+  heartbeat = null;
   closePicker();
+  closeQr();
+  resetClearButton();
   if (state.person) closePerson();
   faces.clear();
   state.people = [];
   renderPeople();
+  disarmPhone();
+  liveState.cart = null;
+  liveState.phone = null;
+  renderLive();
   $("app").hidden = true;
+  $("cartbar").hidden = true;
   $("signed-out").hidden = false;
 }
 
@@ -450,6 +770,18 @@ async function init() {
   else showSignedOut();
 }
 
+function fromExtensionPage(sender) {
+  // Content scripts can message extension pages too: only trust ours.
+  return sender.id === browser.runtime.id && typeof sender.url === "string" && sender.url.startsWith(browser.runtime.getURL(""));
+}
+
+// Live cart/phone state broadcast by the background.
+browser.runtime.onMessage.addListener((msg, sender) => {
+  if (!fromExtensionPage(sender) || msg?.type !== "state") return undefined;
+  applyState(msg);
+  return undefined;
+});
+
 // Sign-in or sign-out from another window.
 browser.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !("tokens" in changes)) return;
@@ -462,6 +794,11 @@ browser.storage.onChanged.addListener((changes, area) => {
   } else showSignedOut();
 });
 
+// Keep the page content clear of the fixed cart bar.
+new ResizeObserver(() => {
+  document.body.style.paddingBottom = `${$("cartbar").offsetHeight + 8}px`;
+}).observe($("cartbar"));
+
 $("signin").addEventListener("click", signIn);
 $("banner-signin").addEventListener("click", signIn);
 $("banner-close").addEventListener("click", hideError);
@@ -470,6 +807,13 @@ $("add-person").addEventListener("click", openPicker);
 $("picker-close").addEventListener("click", closePicker);
 $("picker-more").addEventListener("click", loadPickerPage);
 $("person-remove").addEventListener("click", removePerson);
+const resetClearButton = confirmButton($("cart-clear"), clearCart);
+$("cart-qr").addEventListener("click", () => ($("qr").hidden ? openQr() : closeQr()));
+$("cart-open").addEventListener("click", openInChatGPT);
+$("qr-close").addEventListener("click", closeQr);
+$("qr-new").addEventListener("click", openQr);
+$("qr-copy").addEventListener("click", copyQrUrl);
+$("qr-url").addEventListener("focus", (e) => e.target.select());
 pager.observe($("grid-sentinel"));
 
 init();

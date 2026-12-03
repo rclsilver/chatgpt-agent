@@ -129,8 +129,8 @@ export function createApi({ baseUrl, getToken, fetch }) {
   /**
    * Reads /api/events until signal aborts, reconnecting EVENTS_RETRY_MS after
    * each end or error. onEvent(kind, data) gets parsed JSON; opts.onOpen() is
-   * called on every (re)connection — the stream sends no initial state, so
-   * the caller reloads cart and phone there; opts.onError(err) on failures.
+   * called on every (re)connection — the service then sends the current
+   * "cart" and "phone" views first; opts.onError(err) on failures.
    */
   async function events(onEvent, signal, { onOpen, onError, sleep = defaultSleep } = {}) {
     while (!signal?.aborted) {
@@ -155,6 +155,8 @@ export function createApi({ baseUrl, getToken, fetch }) {
             parser.push(decoder.decode(value, { stream: true }));
             if (signal?.aborted) break;
           }
+          // Flush a multi-byte character split at the very end of the stream.
+          if (!signal?.aborted) parser.push(decoder.decode());
         } finally {
           reader.cancel().catch(() => {});
         }

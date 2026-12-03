@@ -214,3 +214,30 @@ test("events retries after an error and reports it", async () => {
   assert.equal(errors.length, 1);
   assert.equal(errors[0].status, 502);
 });
+
+test("events decodes a multi-byte character split across chunks", async () => {
+  const ac = new AbortController();
+  const got = [];
+  const bytes = new TextEncoder().encode('event: cart\ndata: "é"\n\n');
+  // Cut inside "é" (2 bytes) and send the final newline on its own.
+  const i = bytes.indexOf(0xc3);
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, i + 1));
+      controller.enqueue(bytes.slice(i + 1, bytes.length - 1));
+      controller.enqueue(new TextEncoder().encode("\n"));
+      controller.close();
+    },
+  });
+  let n = 0;
+  const fetch = async () => {
+    if (n++ > 0) {
+      ac.abort();
+      throw new DOMException("aborted", "AbortError");
+    }
+    return new Response(body, { status: 200 });
+  };
+  const api = createApi({ baseUrl: base, getToken: async () => "t", fetch });
+  await api.events((kind, data) => got.push([kind, data]), ac.signal, { sleep: async () => {} });
+  assert.deepEqual(got, [["cart", "é"]]);
+});

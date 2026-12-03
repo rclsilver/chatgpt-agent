@@ -25,10 +25,9 @@
     "default_panel": "sidebar/index.html",
     "default_icon": "icons/icon.svg"
   },
-  "permissions": ["identity", "storage", "tabs", "scripting"],
+  "permissions": ["identity", "storage"],
   "host_permissions": [
     "https://chatgpt-agent.betrancourt.net/*",
-    "https://chatgpt.com/*",
     "https://sso.betrancourt.net/*"
   ]
 }

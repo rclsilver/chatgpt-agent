@@ -211,3 +211,79 @@ test("signOut forgets the tokens", async () => {
   await session.signOut();
   assert.equal(storage.data.tokens, undefined);
 });
+
+test("refresh signs out on 400/401 or invalid_grant/invalid_client only", async () => {
+  const cases = [
+    [400, {}, true],
+    [401, { error: "invalid_client" }, true],
+    [403, { error: "invalid_grant" }, true],
+    [403, {}, false],
+    [429, { error: "slow_down" }, false],
+    [500, {}, false],
+    [503, { error: "temporarily_unavailable" }, false],
+  ];
+  for (const [status, body, signsOut] of cases) {
+    const fetch = async () => jsonResponse(status, body);
+    const { session, storage } = sessionWith({
+      tokens: { accessToken: "A", refreshToken: "R", expiresAt: 0, tokenEndpoint: "T" },
+      fetch,
+    });
+    await assert.rejects(session.getToken(), (err) => (err instanceof SignedOutError) === signsOut, `HTTP ${status}`);
+    assert.equal(storage.data.tokens === undefined, signsOut, `HTTP ${status} ${JSON.stringify(body)}`);
+  }
+});
+
+test("a non-JSON 502 from a proxy during refresh keeps the tokens", async () => {
+  const fetch = async () => new Response("<html>bad gateway</html>", { status: 502 });
+  const { session, storage } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 0, tokenEndpoint: "T" },
+    fetch,
+  });
+  await assert.rejects(session.getToken(), (err) => !(err instanceof SignedOutError));
+  assert.equal(storage.data.tokens.refreshToken, "R");
+});
+
+test("forceRefresh refreshes a token that is not about to expire", async () => {
+  let calls = 0;
+  const fetch = async () => {
+    calls++;
+    return jsonResponse(200, { access_token: "A2", expires_in: 300 });
+  };
+  const { session, storage } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 9e15, tokenEndpoint: "T" },
+    fetch,
+  });
+  await session.forceRefresh();
+  assert.equal(calls, 1);
+  assert.equal(storage.data.tokens.accessToken, "A2");
+  assert.equal(storage.data.tokens.refreshToken, "R");
+  const { session: none } = sessionWith({ fetch });
+  await assert.rejects(none.forceRefresh(), SignedOutError);
+});
+
+test("concurrent signIn calls share one login flow", async () => {
+  const fetch = async (url) => {
+    if (url.endsWith("/.well-known/openid-configuration")) {
+      return jsonResponse(200, { issuer: ISSUER, authorization_endpoint: "https://sso.example/auth", token_endpoint: "https://sso.example/token" });
+    }
+    return jsonResponse(200, { access_token: "A", refresh_token: "R", expires_in: 300 });
+  };
+  let launches = 0;
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const launch = async ({ url }) => {
+    launches++;
+    await gate;
+    return `https://abc.extensions.allizom.org/?state=${new URL(url).searchParams.get("state")}&code=CODE`;
+  };
+  const { session } = sessionWith({ fetch, launch });
+  const a = session.signIn();
+  const b = session.signIn();
+  await new Promise((r) => setTimeout(r, 10));
+  release();
+  await Promise.all([a, b]);
+  assert.equal(launches, 1);
+  // A later sign-in starts a new flow.
+  await session.signIn();
+  assert.equal(launches, 2);
+});
