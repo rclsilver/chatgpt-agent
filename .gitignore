@@ -1,0 +1,6 @@
+/dist/
+/chatgpt-agent
+*.db
+*.db-*
+/extension/web-ext-artifacts/
+node_modules/
