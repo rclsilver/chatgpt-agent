@@ -15,6 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
       - name: Compute tags
         id: tags
         run: |
@@ -24,8 +34,6 @@ jobs:
             tags="${tags},${image}:${GITHUB_REF_NAME}"
           fi
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-qemu-action@v3
 
       - uses: docker/setup-buildx-action@v3
 

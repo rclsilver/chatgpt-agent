@@ -97,3 +97,18 @@ func TestLoadInvalidValues(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadInvalidURLs(t *testing.T) {
+	for _, name := range []string{"PUBLIC_URL", "IMMICH_URL"} {
+		for _, val := range []string{"immich:2283", "/relative/path", "ftp://host", "https://", "not a url"} {
+			t.Run(name+"="+val, func(t *testing.T) {
+				env := required()
+				env[name] = val
+				_, err := Load(getenv(env))
+				if err == nil || !strings.Contains(err.Error(), name) {
+					t.Errorf("expected error mentioning %s for %q, got %v", name, val, err)
+				}
+			})
+		}
+	}
+}

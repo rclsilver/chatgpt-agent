@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -66,6 +67,15 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", "))
 	}
 
+	for _, u := range []struct{ name, val string }{
+		{"PUBLIC_URL", c.PublicURL},
+		{"IMMICH_URL", c.ImmichURL},
+	} {
+		if err := checkURL(u.val); err != nil {
+			return Config{}, fmt.Errorf("%s must be an absolute http(s) URL: %v", u.name, err)
+		}
+	}
+
 	cartMax, err := strconv.Atoi(get("CART_MAX", "10"))
 	if err != nil || cartMax < 1 {
 		return Config{}, fmt.Errorf("CART_MAX must be a positive integer")
@@ -79,4 +89,19 @@ func Load(getenv func(string) string) (Config, error) {
 	c.UploadTTL = ttl
 
 	return c, nil
+}
+
+// checkURL reports an error unless raw is an absolute http or https URL with a host.
+func checkURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("scheme %q is not http or https", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("no host in %q", raw)
+	}
+	return nil
 }
