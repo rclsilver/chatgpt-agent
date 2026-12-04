@@ -116,8 +116,12 @@ export function createOpener({ api, openTab, attach, notify = () => {}, toError 
       res = { ok: false, error: String(err?.message || err) };
     }
     if (!res?.ok) {
-      console.warn("chatgpt-agent: attach failed", res?.error);
-      return failure(typeof res?.error === "string" ? res.error : "attach_failed", MESSAGES.attachFailed);
+      console.warn("chatgpt-agent: attach failed", res?.error, res?.diag);
+      const code = typeof res?.error === "string" ? res.error : "attach_failed";
+      // The code and the page description go into the message so a failure
+      // in the field can be reported as is (nothing personal in them).
+      const detail = [code, typeof res?.diag === "string" ? res.diag : ""].filter(Boolean).join(" · ");
+      return failure(code, `${MESSAGES.attachFailed} [${detail}]`);
     }
 
     const removed = await Promise.allSettled(items.map((item) => api.removeFromCart(item.id)));

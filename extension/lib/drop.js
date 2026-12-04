@@ -124,6 +124,47 @@
   }
 
   /**
+   * Short, non-personal description of what the page looks like, attached to
+   * errors (err.diag) so a failure in the field says where it stopped:
+   * which composer selector matched, the file inputs (a=accept image,
+   * m=multiple, c=capture, d=disabled, f=inside a form) and the preview count.
+   */
+  function describe(doc, stage, files, extra) {
+    const parts = [`stage=${stage}`];
+    let matched = "none";
+    for (const sel of SELECTORS.composer) {
+      try {
+        if (doc.querySelector(sel)) { matched = sel; break; }
+      } catch { /* unsupported selector */ }
+    }
+    if (matched === "none" && doc.querySelector(SELECTORS.prompt)) matched = "#prompt-textarea(no form)";
+    parts.push(`composer=${matched}`);
+    const inputs = [...doc.querySelectorAll('input[type="file"]')].map((i) =>
+      [
+        /image/.test(i.getAttribute("accept") || "") ? "a" : "",
+        i.hasAttribute("multiple") ? "m" : "",
+        i.hasAttribute("capture") ? "c" : "",
+        i.disabled ? "d" : "",
+        i.closest?.("form") ? "f" : "",
+      ].join("") || "-",
+    );
+    parts.push(`inputs=${inputs.length}(${inputs.join(",")})`);
+    parts.push(`previews=${countPreviews(findComposer(doc), files)}/${files.length}`);
+    if (extra) parts.push(extra);
+    return parts.join(" ");
+  }
+
+  function fail(code, doc, stage, files, extra) {
+    const err = new Error(code);
+    try {
+      err.diag = describe(doc, stage, files, extra);
+    } catch (e) {
+      err.diag = `stage=${stage} describe_failed=${e?.message || e}`;
+    }
+    return err;
+  }
+
+  /**
    * attachFiles(doc, files, opts) attaches files to the composer:
    *   1. waits for the composer, then (up to INPUT_GRACE_MS) for its file
    *      input; sets input.files from a DataTransfer and dispatches input +
@@ -156,7 +197,7 @@
     try {
       composer = await wait(() => findComposer(doc), left());
     } catch {
-      throw new Error("no_composer");
+      throw fail("no_composer", doc, "composer", files);
     }
 
     const dt = dataTransfer();
@@ -170,10 +211,19 @@
       // no file input: drop below
     }
 
+    let stage = input ? "input" : "no_input";
+    let inputError = "";
     if (input) {
-      input.files = dt.files;
-      input.dispatchEvent(event("input", dt));
-      input.dispatchEvent(event("change", dt));
+      try {
+        input.files = dt.files;
+        input.dispatchEvent(event("input", dt));
+        input.dispatchEvent(event("change", dt));
+      } catch (e) {
+        inputError = `input_error=${String(e?.message || e).slice(0, 120)}`;
+        input = null;
+      }
+    }
+    if (input) {
       try {
         // Settled: all previews, or at least one (still uploading the rest).
         await wait(() => enough() || countPreviews(findComposer(doc), files) > 0 || null, Math.min(INPUT_SETTLE_MS, left()));
@@ -182,17 +232,23 @@
       }
     }
 
+    let dropError = "";
     if (!input) {
+      stage += "+drop";
       const target = findComposer(doc) || composer;
-      for (const type of ["dragenter", "dragover", "drop"]) target.dispatchEvent(event(type, dt));
+      try {
+        for (const type of ["dragenter", "dragover", "drop"]) target.dispatchEvent(event(type, dt));
+      } catch (e) {
+        dropError = `drop_error=${String(e?.message || e).slice(0, 120)}`;
+      }
     }
 
     try {
       await wait(enough, left());
     } catch {
-      throw new Error("attach_failed");
+      throw fail("attach_failed", doc, stage, files, [inputError, dropError].filter(Boolean).join(" "));
     }
   }
 
-  globalThis.ChatgptAgentDrop = { SELECTORS, waitFor, findComposer, findFileInput, countPreviews, attachFiles };
+  globalThis.ChatgptAgentDrop = { SELECTORS, waitFor, findComposer, findFileInput, countPreviews, describe, attachFiles };
 })();

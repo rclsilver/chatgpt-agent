@@ -1,3 +1,9 @@
+/* The hidden attribute must win over the display rules below (.banner is
+ * display:flex, which otherwise keeps an empty banner on screen). */
+[hidden] {
+  display: none !important;
+}
+
 :root {
   --fg: #1f2328;
   --muted: #656d76;

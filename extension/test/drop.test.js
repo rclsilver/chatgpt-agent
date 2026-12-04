@@ -118,6 +118,25 @@ test("attachFiles rejects attach_failed when the previews never reach the file c
   assert.equal(c.t, 20000, "gives up at the 20 s deadline");
 });
 
+test("attach failures carry a short page description (err.diag)", async () => {
+  const c = clock();
+  const p = page();
+  const err = await attachFiles(p.doc, files, opts(c)).catch((e) => e);
+  assert.equal(err.message, "attach_failed");
+  assert.equal(typeof err.diag, "string");
+  assert.match(err.diag, /^stage=input\+drop /, "says the input was tried, then the drop");
+});
+
+test("an exception while setting the input is reported and the drop is tried", async () => {
+  const c = clock();
+  const p = page();
+  Object.defineProperty(p.input, "files", { set() { throw new Error("Permission denied"); } });
+  const err = await attachFiles(p.doc, files, opts(c)).catch((e) => e);
+  assert.equal(err.message, "attach_failed");
+  assert.match(err.diag, /input_error=Permission denied/);
+  assert.deepEqual(p.form.events, ["dragenter", "dragover", "drop"]);
+});
+
 test("attachFiles falls back to a drop when nothing happens after the input", async () => {
   const c = clock();
   const p = page();

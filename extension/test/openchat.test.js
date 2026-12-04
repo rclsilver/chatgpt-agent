@@ -103,10 +103,11 @@ test("a larger cart allows a larger total", async () => {
 });
 
 test("keeps the cart when the content script cannot attach", async () => {
-  const f = fakes({ attachResult: { ok: false, error: "attach_failed" } });
+  const f = fakes({ attachResult: { ok: false, error: "attach_failed", diag: "stage=input composer=none" } });
   const res = await f.opener.open();
   assert.equal(res.ok, false);
-  assert.equal(res.message, MESSAGES.attachFailed);
+  assert.equal(res.error.code, "attach_failed");
+  assert.equal(res.message, `${MESSAGES.attachFailed} [attach_failed · stage=input composer=none]`);
   assert.ok(!f.log.some((l) => l.startsWith("removeFromCart")));
 });
 
@@ -117,7 +118,7 @@ test("keeps the cart when the tab cannot be opened or scripted", async () => {
     },
   });
   const res = await f.opener.open();
-  assert.equal(res.message, MESSAGES.attachFailed);
+  assert.equal(res.message, `${MESSAGES.attachFailed} [Missing host permission for the tab]`);
   assert.ok(!f.log.some((l) => l.startsWith("removeFromCart")));
 });
 

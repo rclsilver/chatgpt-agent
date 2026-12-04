@@ -4,7 +4,7 @@
 // reach the service API (the background refuses messages from content
 // scripts); it only receives
 //   {type:"attach", files:[{name, type, bytes: ArrayBuffer}]}
-// and answers {ok:true} or {ok:false, error}.
+// and answers {ok:true} or {ok:false, error, diag?} (diag: lib/drop.js describe()).
 
 (() => {
   if (globalThis.chatgptAgentContentLoaded) return;
@@ -18,7 +18,7 @@
     const files = msg.files.map((f) => new File([f.bytes], String(f.name), { type: String(f.type) }));
     return attachFiles(document, files).then(
       () => ({ ok: true }),
-      (err) => ({ ok: false, error: String(err?.message || err) }),
+      (err) => ({ ok: false, error: String(err?.message || err), diag: typeof err?.diag === "string" ? err.diag : undefined }),
     );
   });
 })();
