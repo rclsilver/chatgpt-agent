@@ -50,12 +50,12 @@ type Deps struct {
 type server struct {
 	Deps
 	// thumbSlots bounds the phone thumbnails made at once: decoding a large
-	// photo takes up to 200 MB.
+	// photo may take up to thumb.MaxDecodeBytes.
 	thumbSlots chan struct{}
 }
 
 // maxThumbJobs is the number of phone thumbnails made concurrently.
-const maxThumbJobs = 2
+const maxThumbJobs = 1
 
 // New returns the /api/ handler. It panics if deps.Auth is nil, so that the
 // API can never be served without authentication by mistake.

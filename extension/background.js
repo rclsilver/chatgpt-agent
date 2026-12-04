@@ -26,6 +26,7 @@ const session = createSession({
   clientId: OIDC_CLIENT_ID,
   redirectUri: browser.identity.getRedirectURL(),
   storage: browser.storage.local,
+  sessionStorage: browser.storage.session,
   fetch: fetchFn,
   launchWebAuthFlow: (details) => browser.identity.launchWebAuthFlow(details),
 });
@@ -49,9 +50,18 @@ browser.storage.onChanged.addListener((changes, area) => {
   else live.stop();
 });
 
-// The event page may have been suspended: reopen the stream on start-up.
-session.isSignedIn().then((signedIn) => {
-  if (signedIn) live.start();
+// The event page may have been suspended, or the browser restarted (the
+// access token only lives in storage.session): get an access token, then
+// reopen the stream.
+session.isSignedIn().then(async (signedIn) => {
+  if (!signedIn) return;
+  try {
+    await session.getToken();
+  } catch (err) {
+    if (err instanceof SignedOutError) return; // refresh token refused
+    // Network error…: the stream retries and refreshes on its own.
+  }
+  live.start();
 });
 
 // ---------------------------------------------------------------- ChatGPT tab

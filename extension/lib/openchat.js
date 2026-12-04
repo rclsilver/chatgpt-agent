@@ -7,13 +7,25 @@
 import { errorMessage } from "./api.js";
 
 export const CHATGPT_URL = "https://chatgpt.com/";
-/** ChatGPT's per-image limit (MaxSendBytes) times the default cart size. */
-export const MAX_TOTAL_BYTES = 10 * 20 * 1024 * 1024;
+/** ChatGPT's per-image limit (the service's MaxSendBytes). */
+export const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
+/** Cart size assumed when the service does not give it. */
+const DEFAULT_CART_MAX = 10;
+
+/** Largest total accepted for a cart: one full-size photo per slot. */
+export function maxTotalBytes(cart) {
+  const max = Number.isInteger(cart?.max) && cart.max > 0 ? cart.max : DEFAULT_CART_MAX;
+  return max * MAX_PHOTO_BYTES;
+}
+
+/** French text for a cart over its total size limit (in bytes). */
+export function tooLargeMessage(limit) {
+  return `Photos trop volumineuses (${Math.round(limit / (1024 * 1024))} Mo max au total)`;
+}
 
 export const MESSAGES = {
   busy: "Ouverture déjà en cours",
   empty: "Panier vide",
-  tooLarge: "Photos trop volumineuses (200 Mo max au total)",
   attachFailed: "Impossible de joindre les photos dans ChatGPT (page modifiée ?)",
   notCleared: "Photos jointes, mais elles n'ont pas pu être retirées du panier",
 };
@@ -77,6 +89,7 @@ export function createOpener({ api, openTab, attach, notify = () => {}, toError 
 
     // Every photo is fetched before ChatGPT is opened: nothing half-sent.
     const files = [];
+    const limit = maxTotalBytes(cart);
     let total = 0;
     for (const [i, item] of items.entries()) {
       let file;
@@ -87,7 +100,7 @@ export function createOpener({ api, openTab, attach, notify = () => {}, toError 
         return failure(e.code, itemErrorMessage(i + 1, e), e.status);
       }
       total += file.bytes.byteLength;
-      if (total > MAX_TOTAL_BYTES) return failure("too_large", MESSAGES.tooLarge);
+      if (total > limit) return failure("too_large", tooLargeMessage(limit));
       const type = file.type || "image/jpeg";
       files.push({ name: file.name || `photo-${i + 1}.${EXT[type] || "jpg"}`, type, bytes: file.bytes });
     }

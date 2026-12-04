@@ -399,6 +399,7 @@ func TestPageAndScript(t *testing.T) {
 	for _, tc := range []struct{ path, ctype, contains string }{
 		{"/u/" + e.token, "text/html", `accept="image/*" multiple`},
 		{"/u/static/upload.js", "text/javascript", "Panier plein : photo gardée dans Téléphone"},
+		{"/u/static/upload.js", "text/javascript", "Format non pris en charge : envoie une photo JPEG, PNG ou WebP"},
 	} {
 		w := e.get(tc.path)
 		if w.Code != http.StatusOK {

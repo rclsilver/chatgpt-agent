@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	_ "image/png" // registers PNG with image.Decode
 	"io"
@@ -19,15 +20,15 @@ import (
 const (
 	// MaxSide is the longest side of a thumbnail, in pixels.
 	MaxSide = 512
-	// MaxPixels bounds the images decoded: a 50 megapixel image already
-	// takes 200 MB once decoded.
-	MaxPixels = 50_000_000
+	// MaxDecodeBytes bounds the memory an image may take while decoded, as
+	// estimated by decodeBytes from its header (decompression bombs).
+	MaxDecodeBytes = 256 << 20
 	// Quality is the JPEG quality of thumbnails.
 	Quality = 80
 )
 
 // ErrInvalidImage is returned for data that is not a decodable JPEG, PNG or
-// WebP image, or that is larger than MaxPixels.
+// WebP image, or whose decoding would take more than MaxDecodeBytes.
 var ErrInvalidImage = errors.New("thumb: invalid image")
 
 // Make decodes the JPEG, PNG or WebP image read from r, scales it down so
@@ -38,8 +39,22 @@ func Make(r io.ReadSeeker) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidImage, err)
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > MaxPixels {
+	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return nil, fmt.Errorf("%w: %dx%d pixels", ErrInvalidImage, cfg.Width, cfg.Height)
+	}
+	hdr := header{format: format, width: cfg.Width, height: cfg.Height, model: cfg.ColorModel}
+	if format == "jpeg" {
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		var ok bool
+		if hdr.progressive, hdr.components, ok = jpegFrame(r); !ok {
+			return nil, fmt.Errorf("%w: no JPEG frame header", ErrInvalidImage)
+		}
+	}
+	if n := decodeBytes(hdr); n > MaxDecodeBytes {
+		return nil, fmt.Errorf("%w: %dx%d %s would take %d MiB to decode",
+			ErrInvalidImage, cfg.Width, cfg.Height, format, n>>20)
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, err
@@ -67,6 +82,50 @@ func Make(r io.ReadSeeker) ([]byte, error) {
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+// header is what decodeBytes needs to know about an image.
+type header struct {
+	format        string // as registered with image: "jpeg", "png", "webp"
+	width, height int
+	model         color.Model
+	// JPEG only, from the frame header (SOFn).
+	progressive bool
+	components  int
+}
+
+// decodeBytes estimates, conservatively, the memory taken by decoding the
+// image described by h with the standard and x/image decoders.
+func decodeBytes(h header) int64 {
+	var perPixel int64
+	switch h.format {
+	case "jpeg":
+		// The decoded image: YCbCr (1.5 to 3 bytes per pixel depending on
+		// subsampling), Gray (1) or CMYK (4).
+		perPixel = int64(max(3, h.components))
+		if h.progressive {
+			// Progressive decoding also keeps the coefficients of every
+			// block of every component until the end: 64 int32 per 8×8
+			// block, 4 bytes per pixel and component at most.
+			perPixel += 4 * int64(max(1, h.components))
+		}
+	case "png":
+		perPixel = 4 // RGBA, NRGBA, Gray, Paletted…
+		switch h.model {
+		case color.RGBA64Model, color.NRGBA64Model, color.Gray16Model:
+			perPixel = 8
+		}
+	default: // webp
+		// Lossy images without alpha decode to YCbCr 4:2:0 (1.5 bytes per
+		// pixel). Lossless images and alpha planes go through VP8L, which
+		// decodes 4 bytes per pixel and may copy them once more (color
+		// indexing transform) before the result is built.
+		perPixel = 8
+		if h.model == color.YCbCrModel {
+			perPixel = 2
+		}
+	}
+	return int64(h.width) * int64(h.height) * perPixel
 }
 
 // scaled returns the size of a w×h image fitted in MaxSide×MaxSide (never
@@ -120,48 +179,78 @@ func orient(img *image.RGBA, o int) *image.RGBA {
 // jpegOrientation returns the EXIF orientation tag of the JPEG read from r,
 // or 1 when there is none or the data cannot be parsed.
 func jpegOrientation(r io.Reader) int {
+	o := 1
+	isAPP1 := func(marker byte) bool { return marker == 0xE1 }
+	jpegSegments(r, isAPP1, func(_ byte, seg []byte) bool {
+		if !bytes.HasPrefix(seg, []byte("Exif\x00\x00")) {
+			return false
+		}
+		o = tiffOrientation(seg[6:])
+		return true
+	})
+	return o
+}
+
+// jpegFrame reads the frame header (SOF0, SOF1 or SOF2: the frames Go
+// decodes) of the JPEG read from r; ok is false when there is none.
+func jpegFrame(r io.Reader) (progressive bool, components int, ok bool) {
+	isSOF := func(marker byte) bool { return marker >= 0xC0 && marker <= 0xC2 }
+	jpegSegments(r, isSOF, func(marker byte, seg []byte) bool {
+		// sample precision (1), height (2), width (2), components (1)
+		if len(seg) >= 6 {
+			progressive, components, ok = marker == 0xC2, int(seg[5]), true
+		}
+		return true
+	})
+	return progressive, components, ok
+}
+
+// jpegSegments walks the marker segments of the JPEG read from r up to its
+// first scan and calls visit with the payload of those whose marker is
+// wanted, until visit returns true. It stops silently on malformed data.
+func jpegSegments(r io.Reader, want func(marker byte) bool, visit func(marker byte, seg []byte) (done bool)) {
 	br := bufio.NewReader(r)
 	var soi [2]byte
 	if _, err := io.ReadFull(br, soi[:]); err != nil || soi != [2]byte{0xFF, 0xD8} {
-		return 1
+		return
 	}
 	for {
 		c, err := br.ReadByte()
 		if err != nil || c != 0xFF {
-			return 1
+			return
 		}
 		marker := byte(0xFF)
 		for marker == 0xFF { // fill bytes
 			if marker, err = br.ReadByte(); err != nil {
-				return 1
+				return
 			}
 		}
 		switch {
 		case marker == 0xD9 || marker == 0xDA: // end of image, start of scan
-			return 1
+			return
 		case marker >= 0xD0 && marker <= 0xD8 || marker == 0x01: // no length
 			continue
 		}
 		var l [2]byte
 		if _, err := io.ReadFull(br, l[:]); err != nil {
-			return 1
+			return
 		}
 		n := int(binary.BigEndian.Uint16(l[:])) - 2
 		if n < 0 {
-			return 1
+			return
 		}
-		if marker == 0xE1 {
-			seg := make([]byte, n)
-			if _, err := io.ReadFull(br, seg); err != nil {
-				return 1
-			}
-			if bytes.HasPrefix(seg, []byte("Exif\x00\x00")) {
-				return tiffOrientation(seg[6:])
+		if !want(marker) {
+			if _, err := br.Discard(n); err != nil {
+				return
 			}
 			continue
 		}
-		if _, err := br.Discard(n); err != nil {
-			return 1
+		seg := make([]byte, n)
+		if _, err := io.ReadFull(br, seg); err != nil {
+			return
+		}
+		if visit(marker, seg) {
+			return
 		}
 	}
 }

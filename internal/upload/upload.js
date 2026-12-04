@@ -64,7 +64,7 @@
     switch (status) {
       case 410: return [EXPIRED, "error"];
       case 413: return ["Photo trop lourde (20 Mo maximum)", "error"];
-      case 415: return ["Format non pris en charge (JPEG, PNG ou WebP)", "error"];
+      case 415: return ["Format non pris en charge : envoie une photo JPEG, PNG ou WebP", "error"];
       case 429: return ["Trop d'envois, réessaie dans " + minutes(retryAfter) + " min", "error"];
       default: return ["Échec de l'envoi (" + status + ")", "error"];
     }

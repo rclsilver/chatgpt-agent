@@ -1,15 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ApiError } from "../lib/api.js";
-import { CHATGPT_URL, MAX_TOTAL_BYTES, MESSAGES, createOpener, uniqueNames } from "../lib/openchat.js";
+import {
+  CHATGPT_URL,
+  MAX_PHOTO_BYTES,
+  MESSAGES,
+  createOpener,
+  maxTotalBytes,
+  tooLargeMessage,
+  uniqueNames,
+} from "../lib/openchat.js";
 
 const item = (id, fileUrl) => ({ id, kind: "immich", ref: `r${id}`, thumbUrl: fileUrl, fileUrl });
 
-function fakes({ items, files = {}, attachResult = { ok: true }, removeError } = {}) {
+function fakes({ items, max = 10, files = {}, attachResult = { ok: true }, removeError } = {}) {
   const log = [];
   const cartItems = items ?? [item(1, "/api/assets/a/file"), item(2, "/api/phone/p/file")];
   const api = {
-    cart: async () => ({ items: [...cartItems], max: 10 }),
+    cart: async () => ({ items: [...cartItems], max }),
     fileBlob: async (path) => {
       log.push(`fileBlob ${path}`);
       const f = files[path];
@@ -66,12 +74,32 @@ test("other fileBlob errors use the usual messages", async () => {
   assert.ok(!f.log.some((l) => l.startsWith("removeFromCart")));
 });
 
+test("the total size limit is cart.max photos of 20 MiB", () => {
+  assert.equal(MAX_PHOTO_BYTES, 20 * 1024 * 1024);
+  assert.equal(maxTotalBytes({ max: 10 }), 200 * 1024 * 1024);
+  assert.equal(maxTotalBytes({ max: 25 }), 500 * 1024 * 1024);
+  assert.equal(maxTotalBytes({}), 200 * 1024 * 1024);
+  assert.equal(maxTotalBytes({ max: 0 }), 200 * 1024 * 1024);
+  assert.equal(tooLargeMessage(500 * 1024 * 1024), "Photos trop volumineuses (500 Mo max au total)");
+});
+
 test("aborts when the photos exceed the total size", async () => {
-  const big = { type: "image/jpeg", bytes: { byteLength: MAX_TOTAL_BYTES / 2 + 1 }, name: "" };
-  const f = fakes({ files: { "/api/assets/a/file": big, "/api/phone/p/file": big } });
+  // A cart of 2: 40 MiB in all.
+  const big = { type: "image/jpeg", bytes: { byteLength: MAX_PHOTO_BYTES + 1 }, name: "" };
+  const f = fakes({ max: 2, files: { "/api/assets/a/file": big, "/api/phone/p/file": big } });
   const res = await f.opener.open();
-  assert.equal(res.message, MESSAGES.tooLarge);
+  assert.equal(res.ok, false);
+  assert.equal(res.message, "Photos trop volumineuses (40 Mo max au total)");
   assert.ok(!f.log.some((l) => l.startsWith("openTab")));
+});
+
+test("a larger cart allows a larger total", async () => {
+  // 2 × 15 MiB is over 1 × 20 MiB but within 30 × 20 MiB.
+  const photo = { type: "image/jpeg", bytes: { byteLength: 15 * 1024 * 1024 }, name: "" };
+  const files = { "/api/assets/a/file": photo, "/api/phone/p/file": photo };
+  assert.equal((await fakes({ max: 1, files }).opener.open()).ok, false);
+  const res = await fakes({ max: 30, files }).opener.open();
+  assert.equal(res.ok, true);
 });
 
 test("keeps the cart when the content script cannot attach", async () => {

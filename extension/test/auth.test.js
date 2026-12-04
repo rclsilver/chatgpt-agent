@@ -99,18 +99,38 @@ function memoryStorage(initial = {}) {
 
 const ISSUER = "https://sso.example/auth/realms/r";
 
-function sessionWith({ tokens, fetch, now = () => 1_000_000, launch } = {}) {
-  const storage = memoryStorage(tokens ? { tokens } : {});
+/**
+ * A session whose storage.local holds tokens' refresh token and endpoint and
+ * whose storage.session holds its access token (unless restarted: the browser
+ * was restarted, storage.session is empty). local, when given, is the raw
+ * storage.local content instead.
+ */
+function sessionWith({ tokens, local, restarted = false, fetch, now = () => 1_000_000, launch } = {}) {
+  let localData = local ?? {};
+  let sessionData = {};
+  if (tokens) {
+    localData = { tokens: { refreshToken: tokens.refreshToken, tokenEndpoint: tokens.tokenEndpoint } };
+    if (!restarted) sessionData = { access: { accessToken: tokens.accessToken, expiresAt: tokens.expiresAt } };
+  }
+  const storage = memoryStorage(localData);
+  const sessionStorage = memoryStorage(sessionData);
+  const sets = [];
+  const set = storage.set;
+  storage.set = async (obj) => {
+    sets.push(obj);
+    return set(obj);
+  };
   const session = createSession({
     issuer: ISSUER,
     clientId: "chatgpt-agent",
     redirectUri: "https://abc.extensions.allizom.org/",
     storage,
+    sessionStorage,
     fetch,
     now,
     launchWebAuthFlow: launch,
   });
-  return { session, storage };
+  return { session, storage, sessionStorage, localSets: sets };
 }
 
 test("getToken returns the stored token while more than 60 s are left", async () => {
@@ -137,7 +157,7 @@ test("getToken refreshes when less than 60 s are left, once for concurrent calle
     await new Promise((r) => setTimeout(r, 10));
     return jsonResponse(200, { access_token: "A2", refresh_token: "R2", expires_in: 300 });
   };
-  const { session, storage } = sessionWith({
+  const { session, storage, sessionStorage } = sessionWith({
     tokens: { accessToken: "A", refreshToken: "R", expiresAt: 1_000_000 + 59_000, tokenEndpoint: "T" },
     fetch,
   });
@@ -148,18 +168,20 @@ test("getToken refreshes when less than 60 s are left, once for concurrent calle
   assert.equal(body.get("grant_type"), "refresh_token");
   assert.equal(body.get("refresh_token"), "R");
   assert.equal(body.get("client_id"), "chatgpt-agent");
-  assert.equal(storage.data.tokens.refreshToken, "R2");
-  assert.equal(storage.data.tokens.expiresAt, 1_000_000 + 300_000);
+  assert.equal(sessionStorage.data.access.accessToken, "A2");
+  assert.equal(sessionStorage.data.access.expiresAt, 1_000_000 + 300_000);
+  assert.deepEqual(storage.data.tokens, { refreshToken: "R2", tokenEndpoint: "T" });
 });
 
 test("a rejected refresh signs out", async () => {
   const fetch = async () => jsonResponse(400, { error: "invalid_grant" });
-  const { session, storage } = sessionWith({
+  const { session, storage, sessionStorage } = sessionWith({
     tokens: { accessToken: "A", refreshToken: "R", expiresAt: 0, tokenEndpoint: "T" },
     fetch,
   });
   await assert.rejects(session.getToken(), SignedOutError);
   assert.equal(storage.data.tokens, undefined);
+  assert.equal(sessionStorage.data.access, undefined);
   assert.equal(await session.isSignedIn(), false);
 });
 
@@ -192,24 +214,25 @@ test("signIn runs the PKCE flow and stores the tokens", async () => {
     challenge = p.get("code_challenge");
     return `https://abc.extensions.allizom.org/?state=${p.get("state")}&code=CODE`;
   };
-  const { session, storage } = sessionWith({ fetch, launch });
+  const { session, storage, sessionStorage } = sessionWith({ fetch, launch });
   await session.signIn();
   assert.equal(tokenBody.get("grant_type"), "authorization_code");
   assert.equal(tokenBody.get("code"), "CODE");
   assert.equal(tokenBody.get("redirect_uri"), "https://abc.extensions.allizom.org/");
   assert.equal(await challengeFor(tokenBody.get("code_verifier")), challenge);
-  assert.equal(storage.data.tokens.accessToken, "A");
-  assert.equal(storage.data.tokens.tokenEndpoint, "https://sso.example/token");
+  assert.deepEqual(sessionStorage.data.access, { accessToken: "A", expiresAt: 1_000_000 + 300_000 });
+  assert.deepEqual(storage.data.tokens, { refreshToken: "R", tokenEndpoint: "https://sso.example/token" });
   assert.equal(await session.getToken(), "A");
 });
 
 test("signOut forgets the tokens", async () => {
-  const { session, storage } = sessionWith({
+  const { session, storage, sessionStorage } = sessionWith({
     tokens: { accessToken: "A", refreshToken: "R", expiresAt: 9e15, tokenEndpoint: "T" },
     fetch: async () => assert.fail(),
   });
   await session.signOut();
   assert.equal(storage.data.tokens, undefined);
+  assert.equal(sessionStorage.data.access, undefined);
 });
 
 test("refresh signs out on 400/401 or invalid_grant/invalid_client only", async () => {
@@ -249,14 +272,16 @@ test("forceRefresh refreshes a token that is not about to expire", async () => {
     calls++;
     return jsonResponse(200, { access_token: "A2", expires_in: 300 });
   };
-  const { session, storage } = sessionWith({
+  const { session, storage, sessionStorage, localSets } = sessionWith({
     tokens: { accessToken: "A", refreshToken: "R", expiresAt: 9e15, tokenEndpoint: "T" },
     fetch,
   });
   await session.forceRefresh();
   assert.equal(calls, 1);
-  assert.equal(storage.data.tokens.accessToken, "A2");
-  assert.equal(storage.data.tokens.refreshToken, "R");
+  assert.equal(sessionStorage.data.access.accessToken, "A2");
+  // Without rotation, storage.local is left alone (no sign-in event).
+  assert.deepEqual(storage.data.tokens, { refreshToken: "R", tokenEndpoint: "T" });
+  assert.equal(localSets.length, 0);
   const { session: none } = sessionWith({ fetch });
   await assert.rejects(none.forceRefresh(), SignedOutError);
 });
@@ -286,4 +311,51 @@ test("concurrent signIn calls share one login flow", async () => {
   // A later sign-in starts a new flow.
   await session.signIn();
   assert.equal(launches, 2);
+});
+
+test("the access token is never written to storage.local", async () => {
+  const fetch = async (url) => {
+    if (url.endsWith("/.well-known/openid-configuration")) {
+      return jsonResponse(200, { issuer: ISSUER, authorization_endpoint: "https://sso.example/auth", token_endpoint: "T" });
+    }
+    return jsonResponse(200, { access_token: "SECRET", refresh_token: "R", expires_in: 300 });
+  };
+  const launch = async ({ url }) => `https://abc.extensions.allizom.org/?state=${new URL(url).searchParams.get("state")}&code=C`;
+  const { session, storage, localSets } = sessionWith({ fetch, launch });
+  await session.signIn();
+  await session.forceRefresh();
+  assert.ok(localSets.length > 0);
+  for (const s of localSets) assert.ok(!JSON.stringify(s).includes("SECRET"), JSON.stringify(s));
+  assert.ok(!JSON.stringify(storage.data).includes("SECRET"));
+});
+
+test("after a browser restart (empty storage.session), getToken refreshes", async () => {
+  let calls = 0;
+  const fetch = async (url, init) => {
+    calls++;
+    assert.equal(url, "T");
+    assert.equal(new URLSearchParams(init.body).get("refresh_token"), "R");
+    return jsonResponse(200, { access_token: "A2", expires_in: 300 });
+  };
+  const { session, sessionStorage } = sessionWith({
+    tokens: { accessToken: "A", refreshToken: "R", expiresAt: 9e15, tokenEndpoint: "T" },
+    restarted: true,
+    fetch,
+  });
+  assert.equal(await session.isSignedIn(), true);
+  assert.equal(await session.getToken(), "A2");
+  assert.equal(calls, 1);
+  assert.equal(sessionStorage.data.access.accessToken, "A2");
+  assert.equal(await session.getToken(), "A2");
+  assert.equal(calls, 1);
+});
+
+test("tokens saved by a previous version move the access token out of storage.local", async () => {
+  const { session, storage, sessionStorage } = sessionWith({
+    local: { tokens: { accessToken: "A", refreshToken: "R", expiresAt: 9e15, tokenEndpoint: "T" } },
+    fetch: async () => assert.fail("no network expected"),
+  });
+  assert.equal(await session.getToken(), "A");
+  assert.deepEqual(storage.data.tokens, { refreshToken: "R", tokenEndpoint: "T" });
+  assert.deepEqual(sessionStorage.data.access, { accessToken: "A", expiresAt: 9e15 });
 });

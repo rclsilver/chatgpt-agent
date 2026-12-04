@@ -10,6 +10,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"os"
+	"strings"
 	"testing"
 
 	"golang.org/x/image/webp"
@@ -172,12 +173,13 @@ func TestMakeAppliesOrientation(t *testing.T) {
 	}
 }
 
-// pngHeader returns a PNG made of a valid IHDR chunk for w×h and nothing else.
-func pngHeader(w, h uint32) []byte {
+// pngHeader returns a PNG made of a valid IHDR chunk for a w×h RGB image of
+// the given bit depth, and nothing else.
+func pngHeader(w, h uint32, depth byte) []byte {
 	ihdr := make([]byte, 13)
 	binary.BigEndian.PutUint32(ihdr[0:], w)
 	binary.BigEndian.PutUint32(ihdr[4:], h)
-	ihdr[8], ihdr[9] = 8, 2 // 8-bit RGB
+	ihdr[8], ihdr[9] = depth, 2 // RGB
 	chunk := binary.BigEndian.AppendUint32(nil, 13)
 	chunk = append(chunk, "IHDR"...)
 	chunk = append(chunk, ihdr...)
@@ -190,8 +192,8 @@ func TestMakeRejects(t *testing.T) {
 		"empty":           nil,
 		"text":            []byte("hello"),
 		"gif":             []byte("GIF89a\x01\x00\x01\x00\x00\x00\x00;"),
-		"too many pixels": pngHeader(10000, 5001),
-		"truncated png":   pngHeader(100, 100),
+		"too many pixels": pngHeader(20000, 20000, 8),
+		"truncated png":   pngHeader(100, 100, 8),
 		"truncated jpeg":  encodeJPEG(t, halves(64, 64))[:300],
 	} {
 		if _, err := Make(bytes.NewReader(data)); !errors.Is(err, ErrInvalidImage) {
@@ -210,6 +212,82 @@ func TestJPEGOrientationGarbage(t *testing.T) {
 	} {
 		if o := jpegOrientation(bytes.NewReader(data)); o != 1 {
 			t.Errorf("%x: orientation %d", data, o)
+		}
+	}
+}
+
+// jpegHeader returns a JPEG made of SOI, a JFIF APP0 segment and a frame
+// header (sof: 0xC0 baseline, 0xC2 progressive) for a w×h image with three
+// components, and nothing else: enough for image.DecodeConfig.
+func jpegHeader(sof byte, w, h uint16) []byte {
+	b := []byte{0xFF, 0xD8}
+	b = append(b, 0xFF, 0xE0, 0x00, 0x10)
+	b = append(b, "JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00"...)
+	b = append(b, 0xFF, sof, 0x00, 0x11, 8)
+	b = binary.BigEndian.AppendUint16(b, h)
+	b = binary.BigEndian.AppendUint16(b, w)
+	b = append(b, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1)
+	return b
+}
+
+// Images whose decoding would exceed the memory budget are refused from
+// their header alone, before any decoding.
+func TestMakeRefusesOverBudget(t *testing.T) {
+	for name, data := range map[string][]byte{
+		"progressive jpeg": jpegHeader(0xC2, 6000, 4000), // 24 MP × 15 B
+		"16-bit png":       pngHeader(6000, 6000, 16),    // 36 MP × 8 B
+		"huge 8-bit png":   pngHeader(20000, 20000, 8),
+	} {
+		_, err := Make(bytes.NewReader(data))
+		if !errors.Is(err, ErrInvalidImage) || !strings.Contains(err.Error(), "to decode") {
+			t.Errorf("%s: err = %v, want a refusal over the decode budget", name, err)
+		}
+	}
+	// The same 6000×4000 frame header as a baseline JPEG passes the budget
+	// check and only fails at decoding (no scan data).
+	_, err := Make(bytes.NewReader(jpegHeader(0xC0, 6000, 4000)))
+	if !errors.Is(err, ErrInvalidImage) || strings.Contains(err.Error(), "to decode") {
+		t.Errorf("baseline jpeg: err = %v, want a decoding error", err)
+	}
+}
+
+func TestJPEGFrame(t *testing.T) {
+	for _, tc := range []struct {
+		sof         byte
+		progressive bool
+	}{{0xC0, false}, {0xC1, false}, {0xC2, true}} {
+		p, n, ok := jpegFrame(bytes.NewReader(jpegHeader(tc.sof, 640, 480)))
+		if !ok || p != tc.progressive || n != 3 {
+			t.Errorf("SOF %#x: progressive %v, components %d, ok %v", tc.sof, p, n, ok)
+		}
+	}
+	if _, _, ok := jpegFrame(bytes.NewReader([]byte{0xFF, 0xD8, 0xFF, 0xD9})); ok {
+		t.Error("frame found in a JPEG without one")
+	}
+}
+
+func TestDecodeBytes(t *testing.T) {
+	const budget = MaxDecodeBytes
+	for _, tc := range []struct {
+		name string
+		h    header
+		want int64
+		ok   bool
+	}{
+		{"12 MP baseline jpeg", header{format: "jpeg", width: 4000, height: 3000, components: 3}, 36_000_000, true},
+		{"48 MP baseline jpeg", header{format: "jpeg", width: 8000, height: 6000, components: 3}, 144_000_000, true},
+		{"12 MP progressive jpeg", header{format: "jpeg", width: 4000, height: 3000, components: 3, progressive: true}, 180_000_000, true},
+		{"24 MP progressive jpeg", header{format: "jpeg", width: 6000, height: 4000, components: 3, progressive: true}, 360_000_000, false},
+		{"12 MP CMYK jpeg", header{format: "jpeg", width: 4000, height: 3000, components: 4}, 48_000_000, true},
+		{"12 MP 8-bit png", header{format: "png", width: 4000, height: 3000, model: color.NRGBAModel}, 48_000_000, true},
+		{"36 MP 16-bit png", header{format: "png", width: 6000, height: 6000, model: color.RGBA64Model}, 288_000_000, false},
+		{"12 MP lossy webp", header{format: "webp", width: 4000, height: 3000, model: color.YCbCrModel}, 24_000_000, true},
+		{"12 MP lossless webp", header{format: "webp", width: 4000, height: 3000, model: color.NRGBAModel}, 96_000_000, true},
+		{"max lossless webp", header{format: "webp", width: 16383, height: 16383, model: color.NRGBAModel}, 16383 * 16383 * 8, false},
+	} {
+		got := decodeBytes(tc.h)
+		if got != tc.want || (got <= budget) != tc.ok {
+			t.Errorf("%s: %d bytes (within budget: %v), want %d (%v)", tc.name, got, got <= budget, tc.want, tc.ok)
 		}
 	}
 }

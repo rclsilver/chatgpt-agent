@@ -32,6 +32,14 @@ per client IP). Tokens are kept in memory only: a restart invalidates the QR
 codes currently shown. `X-Forwarded-For` is only trusted from the pod network
 `10.244.0.0/16` (Traefik).
 
+The phone page accepts JPEG, PNG and WebP photos only. iPhones convert their
+HEIC photos to JPEG automatically when picked from a web page; HEIC/HEIF
+photos from Android phones are refused (415), and the page says so: « Format
+non pris en charge : envoie une photo JPEG, PNG ou WebP ». Phone thumbnails
+are made one at a time (on first display), and photos whose decoding would
+take more than 256 MiB (estimated from their header: dimensions, bit depth,
+progressive JPEG) are refused with 422 `invalid_image`.
+
 ## Development
 
 ```sh

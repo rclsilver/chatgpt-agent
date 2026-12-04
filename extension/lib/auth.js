@@ -4,7 +4,13 @@
 /** Refresh the access token when it has less than this left (ms). */
 export const REFRESH_MARGIN_MS = 60_000;
 
-const STORAGE_KEY = "tokens";
+/**
+ * storage.local key of {refreshToken, tokenEndpoint}: present while signed in
+ * (background.js and the sidebar watch it).
+ */
+export const STORAGE_KEY = "tokens";
+/** storage.session key of {accessToken, expiresAt} (memory only). */
+export const ACCESS_KEY = "access";
 
 /** Thrown when there is no usable session: the user must sign in again. */
 export class SignedOutError extends Error {
@@ -115,15 +121,42 @@ function refreshRefused(err) {
  * Session: sign-in, token storage and refresh.
  *
  * deps: issuer, clientId, redirectUri, storage (browser.storage.local-like:
- * get/set/remove), fetch, now, launchWebAuthFlow (browser.identity's).
+ * get/set/remove; keeps the refresh token and the token endpoint),
+ * sessionStorage (browser.storage.session-like, memory only: keeps the
+ * access token), fetch, now, launchWebAuthFlow (browser.identity's).
+ * Without an access token in sessionStorage (browser restarted), the first
+ * getToken() refreshes.
  */
-export function createSession({ issuer, clientId, redirectUri, storage, fetch, now = Date.now, launchWebAuthFlow }) {
+export function createSession({
+  issuer,
+  clientId,
+  redirectUri,
+  storage,
+  sessionStorage,
+  fetch,
+  now = Date.now,
+  launchWebAuthFlow,
+}) {
   let refreshing = null;
   let signingIn = null;
 
+  /** {refreshToken, tokenEndpoint, accessToken, expiresAt} or null. */
   async function load() {
-    const got = await storage.get(STORAGE_KEY);
-    return got[STORAGE_KEY] || null;
+    const saved = (await storage.get(STORAGE_KEY))[STORAGE_KEY];
+    if (!saved) return null;
+    let access = (await sessionStorage.get(ACCESS_KEY))[ACCESS_KEY] || null;
+    if ("accessToken" in saved || "expiresAt" in saved) {
+      // Saved by a previous version: move the access token out of storage.local.
+      if (!access && saved.accessToken) access = { accessToken: saved.accessToken, expiresAt: saved.expiresAt };
+      if (access) await sessionStorage.set({ [ACCESS_KEY]: access });
+      await storage.set({ [STORAGE_KEY]: { refreshToken: saved.refreshToken ?? null, tokenEndpoint: saved.tokenEndpoint } });
+    }
+    return {
+      refreshToken: saved.refreshToken ?? null,
+      tokenEndpoint: saved.tokenEndpoint,
+      accessToken: access?.accessToken ?? null,
+      expiresAt: access?.accessToken ? access.expiresAt : 0,
+    };
   }
 
   async function store(body, tokenEndpoint, previous) {
@@ -133,11 +166,17 @@ export function createSession({ issuer, clientId, redirectUri, storage, fetch, n
       expiresAt: now() + body.expires_in * 1000,
       tokenEndpoint,
     };
-    await storage.set({ [STORAGE_KEY]: tokens });
+    await sessionStorage.set({ [ACCESS_KEY]: { accessToken: tokens.accessToken, expiresAt: tokens.expiresAt } });
+    // storage.local only changes with the refresh token (rotation, sign-in):
+    // its listeners see a sign-in, not every refresh.
+    if (!previous || previous.refreshToken !== tokens.refreshToken || previous.tokenEndpoint !== tokenEndpoint) {
+      await storage.set({ [STORAGE_KEY]: { refreshToken: tokens.refreshToken, tokenEndpoint } });
+    }
     return tokens;
   }
 
   async function signOut() {
+    await sessionStorage.remove(ACCESS_KEY);
     await storage.remove(STORAGE_KEY);
   }
 
