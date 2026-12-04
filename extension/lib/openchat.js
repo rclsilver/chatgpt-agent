@@ -7,6 +7,18 @@
 import { errorMessage } from "./api.js";
 
 export const CHATGPT_URL = "https://chatgpt.com/";
+
+/** Host permission needed to inject the content script into ChatGPT. */
+export const CHATGPT_ORIGINS = { origins: ["https://chatgpt.com/*"] };
+
+/**
+ * True once a tab has finished loading ChatGPT itself. A new tab first
+ * reports status "complete" for about:blank, before navigating: injecting
+ * then fails with "Missing host permission for the tab".
+ */
+export function isChatGPTLoaded(tab) {
+  return tab?.status === "complete" && typeof tab.url === "string" && tab.url.startsWith(CHATGPT_URL);
+}
 /** ChatGPT's per-image limit (the service's MaxSendBytes). */
 export const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
 /** Cart size assumed when the service does not give it. */
@@ -27,6 +39,7 @@ export const MESSAGES = {
   busy: "Ouverture déjà en cours",
   empty: "Panier vide",
   attachFailed: "Impossible de joindre les photos dans ChatGPT (page modifiée ?)",
+  noPermission: "Autorise l'extension à accéder à chatgpt.com pour pouvoir y joindre les photos.",
   notCleared: "Photos jointes, mais elles n'ont pas pu être retirées du panier",
 };
 

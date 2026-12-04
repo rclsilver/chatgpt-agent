@@ -5,6 +5,7 @@
 // ({type:"state"} broadcasts, {type:"getState"} on start).
 
 import { errorMessage } from "../lib/api.js";
+import { CHATGPT_ORIGINS, MESSAGES } from "../lib/openchat.js";
 import {
   cartFullMessage,
   cartLabel,
@@ -691,7 +692,22 @@ async function clearCart() {
 
 async function openInChatGPT() {
   if (opening || openStep !== null) return;
+  // Firefox does not always grant MV3 host permissions (notably when an
+  // update adds one): ask for chatgpt.com here, while handling the click —
+  // permissions.request() must run within the user gesture, before any await.
+  const permission = browser.permissions.request(CHATGPT_ORIGINS);
   opening = true;
+  let granted = false;
+  try {
+    granted = await permission;
+  } catch {
+    granted = false;
+  }
+  if (!granted) {
+    opening = false;
+    showError({ code: "no_permission" }, MESSAGES.noPermission);
+    return;
+  }
   hideError();
   renderCart();
   let res;

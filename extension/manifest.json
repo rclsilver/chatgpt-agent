@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "chatgpt-agent",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Choisir des photos Immich ou du téléphone et les joindre à une nouvelle conversation ChatGPT.",
   "browser_specific_settings": {
     "gecko": {

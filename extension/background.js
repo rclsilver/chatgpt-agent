@@ -17,7 +17,7 @@ import { createSession, SignedOutError } from "./lib/auth.js";
 import { ApiError, createApi } from "./lib/api.js";
 import { createStateStore } from "./lib/state.js";
 import { createLiveEvents } from "./lib/live.js";
-import { createOpener } from "./lib/openchat.js";
+import { createOpener, isChatGPTLoaded } from "./lib/openchat.js";
 
 const fetchFn = (...args) => fetch(...args);
 
@@ -85,19 +85,19 @@ async function openTab(url) {
   let onUpdated;
   let onRemoved;
   const loaded = new Promise((resolve, reject) => {
-    onUpdated = (tabId, change) => {
-      if (tabId === tab.id && change.status === "complete") resolve(tab.id);
+    onUpdated = (tabId, _change, t) => {
+      if (tabId === tab.id && isChatGPTLoaded(t)) resolve(tab.id);
     };
     onRemoved = (tabId) => {
       if (tabId === tab.id) reject(new Error("tab_closed"));
     };
-    browser.tabs.onUpdated.addListener(onUpdated, { tabId: tab.id, properties: ["status"] });
+    browser.tabs.onUpdated.addListener(onUpdated, { tabId: tab.id, properties: ["status", "url"] });
     browser.tabs.onRemoved.addListener(onRemoved);
   });
   try {
     // Already loaded before the listener was added?
     const now = await browser.tabs.get(tab.id);
-    if (now.status === "complete") return tab.id;
+    if (isChatGPTLoaded(now)) return tab.id;
     return await withTimeout(loaded, TAB_LOAD_TIMEOUT_MS, "tab_timeout");
   } finally {
     browser.tabs.onUpdated.removeListener(onUpdated);

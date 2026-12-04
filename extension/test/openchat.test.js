@@ -6,6 +6,7 @@ import {
   MAX_PHOTO_BYTES,
   MESSAGES,
   createOpener,
+  isChatGPTLoaded,
   maxTotalBytes,
   tooLargeMessage,
   uniqueNames,
@@ -175,4 +176,12 @@ test("a failed removal still reports success, with a warning", async () => {
   }
   assert.deepEqual(res, { ok: true, warning: MESSAGES.notCleared });
   assert.deepEqual(f.log.filter((l) => l.startsWith("removeFromCart")), ["removeFromCart 1", "removeFromCart 2"]);
+});
+
+test("isChatGPTLoaded waits for ChatGPT itself, not the initial about:blank", () => {
+  assert.equal(isChatGPTLoaded({ status: "complete", url: "about:blank" }), false);
+  assert.equal(isChatGPTLoaded({ status: "loading", url: "https://chatgpt.com/" }), false);
+  assert.equal(isChatGPTLoaded({ status: "complete" }), false, "no url: not visible yet");
+  assert.equal(isChatGPTLoaded({ status: "complete", url: "https://chatgpt.com/" }), true);
+  assert.equal(isChatGPTLoaded({ status: "complete", url: "https://chatgpt.com/?model=x" }), true);
 });
