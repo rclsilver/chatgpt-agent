@@ -291,3 +291,47 @@ func TestStreamRejectsForeignPaths(t *testing.T) {
 		t.Fatalf("fake received %d requests, want 0", n)
 	}
 }
+
+func TestSearchPeople(t *testing.T) {
+	c, _ := newFake(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/search/person" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("x-api-key"); got != testKey {
+			t.Errorf("x-api-key = %q, want %q", got, testKey)
+		}
+		q := r.URL.Query()
+		if q.Get("name") != "Ma rie&x" || q.Get("withHidden") != "false" || len(q) != 2 {
+			t.Errorf("query = %v", q)
+		}
+		// Immich v3.4.2 answers a bare array of PersonResponseDto.
+		_, _ = io.WriteString(w, `[
+			{"id":"`+personID+`","name":"Marie","isHidden":false,"birthDate":null,"thumbnailPath":"/x"},
+			{"id":"`+assetID+`","name":"","isHidden":false},
+			{"id":"`+otherAsset+`","name":"Marielle","isHidden":false}]`)
+	})
+
+	people, err := c.SearchPeople(context.Background(), "Ma rie&x")
+	if err != nil {
+		t.Fatalf("SearchPeople: %v", err)
+	}
+	want := []Person{{ID: personID, Name: "Marie"}, {ID: otherAsset, Name: "Marielle"}}
+	if len(people) != len(want) || people[0] != want[0] || people[1] != want[1] {
+		t.Fatalf("people = %+v, want %+v", people, want)
+	}
+}
+
+func TestSearchPeopleErrors(t *testing.T) {
+	c, _ := newFake(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	if _, err := c.SearchPeople(context.Background(), "a"); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("err = %v, want ErrUpstream", err)
+	}
+	c, _ = newFake(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"people":[]}`)
+	})
+	if _, err := c.SearchPeople(context.Background(), "a"); !errors.Is(err, ErrUpstream) {
+		t.Fatalf("object instead of array: err = %v, want ErrUpstream", err)
+	}
+}

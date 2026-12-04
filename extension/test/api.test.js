@@ -35,6 +35,7 @@ test("routes and bodies match the server API", async () => {
   });
   const api = createApi({ baseUrl: base, getToken: async () => "t", fetch });
   await api.immichPeople(2);
+  await api.searchImmichPeople("Hélène & co");
   await api.addPerson("p1", "Marie");
   await api.removePerson("p1");
   await api.personAssets("p1", 3);
@@ -51,6 +52,7 @@ test("routes and bodies match the server API", async () => {
   const got = calls.map((c) => `${c.init.method || "GET"} ${c.url.slice(base.length)}`);
   assert.deepEqual(got, [
     "GET /api/immich/people?page=2",
+    "GET /api/immich/people/search?q=H%C3%A9l%C3%A8ne%20%26%20co",
     "POST /api/people",
     "DELETE /api/people/p1",
     "GET /api/people/p1/assets?page=3",
@@ -65,9 +67,9 @@ test("routes and bodies match the server API", async () => {
     "DELETE /api/phone/ph1",
     "POST /api/upload-tokens",
   ]);
-  assert.deepEqual(JSON.parse(calls[1].init.body), { immichId: "p1", name: "Marie" });
-  assert.deepEqual(JSON.parse(calls[8].init.body), { kind: "immich", ref: "a1" });
-  assert.equal(new Headers(calls[1].init.headers).get("Content-Type"), "application/json");
+  assert.deepEqual(JSON.parse(calls[2].init.body), { immichId: "p1", name: "Marie" });
+  assert.deepEqual(JSON.parse(calls[9].init.body), { kind: "immich", ref: "a1" });
+  assert.equal(new Headers(calls[2].init.headers).get("Content-Type"), "application/json");
 });
 
 test("ids are URL-encoded", async () => {

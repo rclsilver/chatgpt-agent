@@ -407,3 +407,24 @@ button:disabled {
   font-size: 0.85em;
   font-style: italic;
 }
+
+.search {
+  display: block;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 3px 6px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.search:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.search[hidden] {
+  display: none;
+}

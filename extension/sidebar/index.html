@@ -23,8 +23,10 @@
           <h2>Personnes</h2>
           <button id="add-person" type="button">+ Ajouter</button>
         </div>
+        <input id="people-filter" class="search" type="search" placeholder="Filtrer…" aria-label="Filtrer les personnes" maxlength="100" autocomplete="off" hidden />
         <ul id="people" class="people"></ul>
         <p id="people-empty" class="hint" hidden>Aucune personne. Clique sur « + Ajouter ».</p>
+        <p id="people-nomatch" class="hint" hidden>Aucune personne ne correspond.</p>
       </section>
 
       <section id="picker" hidden>
@@ -32,6 +34,7 @@
           <h2>Ajouter une personne</h2>
           <button id="picker-close" type="button">Fermer</button>
         </div>
+        <input id="picker-search" class="search" type="search" placeholder="Rechercher dans Immich…" aria-label="Rechercher une personne dans Immich" maxlength="100" autocomplete="off" />
         <ul id="picker-list" class="picker"></ul>
         <p id="picker-status" class="hint"></p>
         <button id="picker-more" type="button" hidden>Plus de personnes</button>

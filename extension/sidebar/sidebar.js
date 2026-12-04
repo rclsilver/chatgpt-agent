@@ -16,6 +16,7 @@ import {
   phoneThumbUrl,
 } from "../lib/state.js";
 import { formatCountdown, formatValidity, qrDataUrl, remainingMs } from "../lib/qr.js";
+import { PEOPLE_FILTER_MIN, SEARCH_DEBOUNCE_MS, debounce, filterPeople, pickerQuery } from "../lib/search.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -211,8 +212,13 @@ async function loadPeople() {
 
 function renderPeople() {
   const list = $("people");
+  const filter = $("people-filter");
+  // The filter only shows up for a long list; hiding it also clears it.
+  filter.hidden = state.people.length <= PEOPLE_FILTER_MIN;
+  if (filter.hidden) filter.value = "";
+  const shown = filterPeople(state.people, filter.value);
   const items = [];
-  for (const p of state.people) {
+  for (const p of shown) {
     const selected = state.person?.immichId === p.immichId;
     const btn = el("button", { type: "button", class: selected ? "selected" : "", title: p.name, onclick: () => openPerson(p) }, [
       thumbImg("face", p.immichId, "face"),
@@ -222,35 +228,91 @@ function renderPeople() {
   }
   setChildren(list, items);
   $("people-empty").hidden = state.people.length > 0;
+  $("people-nomatch").hidden = state.people.length === 0 || shown.length > 0;
 }
 
 // ---------------------------------------------------------------- picker
 
 let pickerPage = 1;
-// Bumped on open/close: a page answered for an older picker is dropped.
+// Bumped on open/close and on every search change: a page or search result
+// answered for an older picker or query is dropped.
 let pickerGen = 0;
 let pickerLoading = false;
+// Current Immich search ("" = the paginated list of everyone).
+let pickerSearch = "";
+
+const debouncedPickerSearch = debounce(() => setPickerSearch(pickerQuery($("picker-search").value)), SEARCH_DEBOUNCE_MS);
+
+function resetPickerList() {
+  pickerGen++;
+  pickerLoading = false;
+  pickerPage = 1;
+  $("picker-more").hidden = true;
+  $("picker-status").textContent = "";
+  setChildren($("picker-list"));
+}
 
 function openPicker() {
-  pickerGen++;
+  debouncedPickerSearch.cancel();
   pickerFaces.clear();
   $("picker").hidden = false;
-  setChildren($("picker-list"));
-  pickerPage = 1;
-  pickerLoading = false;
+  $("picker-search").value = "";
+  pickerSearch = "";
+  resetPickerList();
   loadPickerPage();
+  $("picker-search").focus();
 }
 
 function closePicker() {
+  debouncedPickerSearch.cancel();
   pickerGen++;
   pickerLoading = false;
   $("picker").hidden = true;
+  $("picker-search").value = "";
+  pickerSearch = "";
   setChildren($("picker-list"));
   pickerFaces.clear();
 }
 
+/** Switches the picker to the results for q, or back to the full list when q is "". */
+function setPickerSearch(q) {
+  if ($("picker").hidden || q === pickerSearch) return;
+  pickerSearch = q;
+  resetPickerList();
+  if (q === "") loadPickerPage();
+  else searchPicker(q);
+}
+
+async function searchPicker(q) {
+  const gen = pickerGen;
+  $("picker-status").textContent = "Recherche…";
+  let res;
+  try {
+    res = await call("searchImmichPeople", q);
+  } catch (err) {
+    if (gen !== pickerGen) return;
+    $("picker-status").textContent = errorMessage(err);
+    showError(err);
+    return;
+  }
+  if (gen !== pickerGen) return;
+  appendPickerPeople(res.people);
+  $("picker-status").textContent = res.people.length === 0 ? "Aucune personne trouvée." : "";
+}
+
+function appendPickerPeople(people) {
+  const registered = new Set(state.people.map((p) => p.immichId));
+  for (const p of people) {
+    if (!p.name) continue;
+    const btn = el("button", { type: "button", title: p.name }, [thumbImg("pickerFace", p.id, "face"), el("span", { text: p.name })]);
+    btn.disabled = registered.has(p.id);
+    btn.addEventListener("click", () => addPerson(p, btn));
+    $("picker-list").append(el("li", {}, [btn]));
+  }
+}
+
 async function loadPickerPage() {
-  if (pickerLoading) return;
+  if (pickerLoading || pickerSearch !== "") return;
   const gen = pickerGen;
   pickerLoading = true;
   $("picker-more").hidden = true;
@@ -268,15 +330,7 @@ async function loadPickerPage() {
   if (gen !== pickerGen) return;
   pickerLoading = false;
   $("picker-status").textContent = "";
-  const registered = new Set(state.people.map((p) => p.immichId));
-  for (const p of res.people) {
-    if (!p.name) continue;
-    const already = registered.has(p.id);
-    const btn = el("button", { type: "button", title: p.name }, [thumbImg("pickerFace", p.id, "face"), el("span", { text: p.name })]);
-    btn.disabled = already;
-    btn.addEventListener("click", () => addPerson(p, btn));
-    $("picker-list").append(el("li", {}, [btn]));
-  }
+  appendPickerPeople(res.people);
   if (res.people.length === 0 && pickerPage === 1) $("picker-status").textContent = "Aucune personne nommée dans Immich.";
   if (res.hasNext) {
     pickerPage++;
@@ -846,6 +900,24 @@ $("signout").addEventListener("click", signOut);
 $("add-person").addEventListener("click", openPicker);
 $("picker-close").addEventListener("click", closePicker);
 $("picker-more").addEventListener("click", loadPickerPage);
+$("picker-search").addEventListener("input", debouncedPickerSearch);
+$("picker-search").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") debouncedPickerSearch.flush();
+  else if (e.key === "Escape" && e.target.value !== "") {
+    e.preventDefault();
+    e.target.value = "";
+    debouncedPickerSearch.cancel();
+    setPickerSearch("");
+  }
+});
+$("people-filter").addEventListener("input", renderPeople);
+$("people-filter").addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && e.target.value !== "") {
+    e.preventDefault();
+    e.target.value = "";
+    renderPeople();
+  }
+});
 $("person-remove").addEventListener("click", removePerson);
 const resetClearButton = confirmButton($("cart-clear"), clearCart);
 $("cart-qr").addEventListener("click", () => ($("qr").hidden ? openQr() : closeQr()));

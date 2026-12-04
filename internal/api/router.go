@@ -70,6 +70,7 @@ func New(deps Deps) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/immich/people", s.immichPeople)
+	mux.HandleFunc("GET /api/immich/people/search", s.searchImmichPeople)
 	mux.HandleFunc("GET /api/immich/people/{id}/thumbnail", s.personThumbnail)
 	mux.HandleFunc("GET /api/assets/{id}/thumbnail", s.assetThumbnail)
 	mux.HandleFunc("GET /api/assets/{id}/file", s.assetFile)

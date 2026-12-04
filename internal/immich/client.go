@@ -125,23 +125,44 @@ func (c *Client) ListPeople(ctx context.Context, page int) (people []Person, has
 		"size":       {strconv.Itoa(peoplePageSize)},
 	}
 	var out struct {
-		People []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"people"`
-		HasNextPage bool `json:"hasNextPage"`
+		People      []personDTO `json:"people"`
+		HasNextPage bool        `json:"hasNextPage"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, "/api/people?"+q.Encode(), nil, &out); err != nil {
 		return nil, false, err
 	}
-	people = make([]Person, 0, len(out.People))
-	for _, p := range out.People {
+	return namedPeople(out.People), out.HasNextPage, nil
+}
+
+// SearchPeople returns the visible people whose name matches name (Immich
+// does the matching), skipping unnamed ones. Immich v3.4.2
+// GET /api/search/person answers a bare, unpaginated array.
+func (c *Client) SearchPeople(ctx context.Context, name string) ([]Person, error) {
+	q := url.Values{
+		"name":       {name},
+		"withHidden": {"false"},
+	}
+	var out []personDTO
+	if err := c.doJSON(ctx, http.MethodGet, "/api/search/person?"+q.Encode(), nil, &out); err != nil {
+		return nil, err
+	}
+	return namedPeople(out), nil
+}
+
+type personDTO struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func namedPeople(dtos []personDTO) []Person {
+	people := make([]Person, 0, len(dtos))
+	for _, p := range dtos {
 		if p.Name == "" {
 			continue
 		}
 		people = append(people, Person{ID: p.ID, Name: p.Name})
 	}
-	return people, out.HasNextPage, nil
+	return people
 }
 
 // PersonAssets returns one page (1-based) of a person's photos, newest first.

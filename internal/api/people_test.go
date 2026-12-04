@@ -549,6 +549,7 @@ func TestRoutesRequireAuth(t *testing.T) {
 	e := newEnv(t, nil)
 	routes := []string{
 		"GET /api/immich/people",
+		"GET /api/immich/people/search?q=a",
 		"GET /api/immich/people/" + personA + "/thumbnail",
 		"GET /api/assets/" + assetA + "/thumbnail",
 		"GET /api/assets/" + assetA + "/file",
@@ -651,4 +652,54 @@ func TestStreamStopsOnClientDisconnect(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("upstream still streaming 5 s after the client went away")
 	}
+}
+
+func TestImmichPeopleSearch(t *testing.T) {
+	e := newEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/search/person" {
+			t.Errorf("unexpected Immich request %s", r.URL)
+		}
+		fmt.Fprintf(w, `[{"id":%q,"name":"Hélène"},{"id":%q,"name":""}]`, personA, assetA)
+	})
+	w := e.do("GET", "/api/immich/people/search?q=%20h%C3%A9l%20", "")
+	if w.Code != 200 {
+		t.Fatalf("status %d body %s", w.Code, w.Body)
+	}
+	want := fmt.Sprintf(`{"people":[{"id":%q,"name":"Hélène"}]}`, personA)
+	if got := strings.TrimSpace(w.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if !e.immich.requested("name=h%C3%A9l&") || !e.immich.requested("withHidden=false") {
+		t.Errorf("query not trimmed/forwarded: %v", e.immich.requests())
+	}
+}
+
+func TestImmichPeopleSearchEmpty(t *testing.T) {
+	e := newEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `[]`)
+	})
+	w := e.do("GET", "/api/immich/people/search?q=zzz", "")
+	if got := strings.TrimSpace(w.Body.String()); w.Code != 200 || got != `{"people":[]}` {
+		t.Errorf("status %d body %s, want {\"people\":[]}", w.Code, got)
+	}
+}
+
+func TestImmichPeopleSearchInvalidQuery(t *testing.T) {
+	e := newEnv(t, nil)
+	for _, q := range []string{"", "q=", "q=%20%20", "q=" + strings.Repeat("%C3%A9", 101)} {
+		wantError(t, e.do("GET", "/api/immich/people/search?"+q, ""), http.StatusBadRequest, "invalid_query")
+	}
+	if n := len(e.immich.requests()); n != 0 {
+		t.Errorf("Immich received %d requests for invalid queries", n)
+	}
+	e2 := newEnv(t, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `[]`) })
+	if w := e2.do("GET", "/api/immich/people/search?q="+strings.Repeat("%C3%A9", 100), ""); w.Code != 200 {
+		t.Errorf("100 runes: status %d body %s", w.Code, w.Body)
+	}
+}
+
+func TestImmichPeopleSearchDown502(t *testing.T) {
+	e := newEnv(t, nil)
+	e.immich.srv.Close()
+	wantError(t, e.do("GET", "/api/immich/people/search?q=a", ""), http.StatusBadGateway, "immich_unavailable")
 }

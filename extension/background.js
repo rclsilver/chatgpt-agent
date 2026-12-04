@@ -124,6 +124,7 @@ const opener = createOpener({
 // Methods the sidebar may call (events go through the background only).
 const API_METHODS = new Set([
   "immichPeople",
+  "searchImmichPeople",
   "people",
   "addPerson",
   "removePerson",

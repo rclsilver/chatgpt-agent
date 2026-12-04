@@ -209,6 +209,7 @@ export function createApi({ baseUrl, getToken, fetch }) {
 
   return {
     immichPeople: (page = 1) => json("GET", `/api/immich/people?page=${enc(page)}`),
+    searchImmichPeople: (q) => json("GET", `/api/immich/people/search?q=${enc(q)}`),
     people: () => json("GET", "/api/people"),
     addPerson: (immichId, name) => json("POST", "/api/people", { immichId, name }),
     removePerson: (id) => json("DELETE", p("/api/people", id)),

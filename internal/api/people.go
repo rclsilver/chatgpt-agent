@@ -35,18 +35,47 @@ func (s *server) immichPeople(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	type person struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	}
 	out := struct {
-		People  []person `json:"people"`
-		HasNext bool     `json:"hasNext"`
-	}{People: make([]person, len(people)), HasNext: hasNext}
-	for i, p := range people {
-		out.People[i] = person{p.ID, p.Name}
-	}
+		People  []immichPersonJSON `json:"people"`
+		HasNext bool               `json:"hasNext"`
+	}{immichPeopleJSON(people), hasNext}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// maxSearchQuery is the longest people search query accepted, in runes.
+const maxSearchQuery = 100
+
+// searchImmichPeople forwards ?q= (trimmed, 1–maxSearchQuery runes) to
+// Immich's name search and answers {"people":[{"id","name"}]}.
+func (s *server) searchImmichPeople(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if n := utf8.RuneCountInString(q); n == 0 || n > maxSearchQuery {
+		writeJSONError(w, http.StatusBadRequest, "invalid_query", nil)
+		return
+	}
+	ctx, cancel := jsonCtx(r)
+	defer cancel()
+	people, err := s.Immich.SearchPeople(ctx, q)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		People []immichPersonJSON `json:"people"`
+	}{immichPeopleJSON(people)})
+}
+
+type immichPersonJSON struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func immichPeopleJSON(people []immich.Person) []immichPersonJSON {
+	out := make([]immichPersonJSON, len(people))
+	for i, p := range people {
+		out[i] = immichPersonJSON{p.ID, p.Name}
+	}
+	return out
 }
 
 func (s *server) personThumbnail(w http.ResponseWriter, r *http.Request) {
